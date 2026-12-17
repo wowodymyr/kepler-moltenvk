@@ -956,7 +956,14 @@ void MVKGraphicsPipeline::initDynamicState(const VkGraphicsPipelineCreateInfo* p
 	// Some dynamic states have other restrictions
 	if (_dynamicStateFlags.has(MVKRenderStateFlag::VertexStride)) {
 		if ( !getMetalFeatures().dynamicVertexStride ) {
-			setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "This device and platform does not support VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE (macOS 14.0 or iOS/tvOS 17.0, plus either Apple4 or Mac2 GPU)."));
+			// Emulate by baking the stride from the pipeline's vertex binding descriptions into the pipeline.
+			// This is correct as long as the app binds vertex buffers with the same stride it declared.
+			static bool wasLogged = false;
+			if ( !wasLogged ) {
+				wasLogged = true;
+				MVKLogWarn("This device does not natively support VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE. Emulating it with the static strides declared in pipeline vertex binding descriptions.");
+			}
+			_isVertexStrideEmulated = true;
 			_dynamicStateFlags.remove(MVKRenderStateFlag::VertexStride);
 		}
 	}
@@ -1001,6 +1008,11 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 		MVKRenderPipelineCompiler* plc = new MVKRenderPipelineCompiler(this);
 		plState = plc->newMTLRenderPipelineState(plDesc);	// retained
 		plc->destroy();
+		if ((getenv("MVK_KEPLER_PASS_TIMING") || getenv("MVK_KEPLER_SIGNPOSTS")) && _keplerLabel.empty()) {
+			NSString* vs = plDesc.vertexFunction.label ?: @"-";
+			NSString* fs = plDesc.fragmentFunction.label ?: @"-";
+			_keplerLabel = std::string("vs:") + vs.UTF8String + " fs:" + fs.UTF8String;
+		}
 		if ( !plState ) { _hasValidMTLPipelineStates = false; }
 	}
 	return plState;
@@ -1734,6 +1746,13 @@ bool MVKGraphicsPipeline::addVertexInputToPipeline(T* inputDesc,
                 return false;
             }
 
+			if (_isVertexStrideEmulated) {
+				_emulatedVertexStrides[pVKVB->binding] = pVKVB->stride;
+				if (pVKVB->stride == 0) {
+					MVKLogWarn("Pipeline declares vertex binding %u with stride 0 while VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE is emulated. Rendering may be incorrect.", pVKVB->binding);
+				}
+			}
+
 			maxBinding = max<int32_t>(pVKVB->binding, maxBinding);
 			uint32_t vbIdx = getMetalBufferIndexForVertexAttributeBinding(pVKVB->binding);
 			_mtlVertexBuffers.set(vbIdx);
@@ -2056,7 +2075,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
-    shaderConfig.options.mslOptions.swizzle_texture_samples = !mtlFeats.nativeTextureSwizzle;
+    shaderConfig.options.mslOptions.swizzle_texture_samples = _device->shouldCompileShaderSwizzle();
 	shaderConfig.options.mslOptions.texture_buffer_native = true;
 
 	bool useMetalArgBuff = isUsingMetalArgumentBuffers();
@@ -2501,7 +2520,7 @@ MVKMTLFunction MVKComputePipeline::getMTLFunction(const VkComputePipelineCreateI
     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
-    shaderConfig.options.mslOptions.swizzle_texture_samples = !mtlFeats.nativeTextureSwizzle;
+    shaderConfig.options.mslOptions.swizzle_texture_samples = _device->shouldCompileShaderSwizzle();
 	shaderConfig.options.mslOptions.texture_buffer_native = true;
 	shaderConfig.options.mslOptions.dispatch_base = _allowsDispatchBase;
 	shaderConfig.options.mslOptions.texture_1D_as_2D = mvkCfg.texture1DAs2D;

@@ -17,6 +17,9 @@
  */
 
 #include "MVKDescriptorSet.h"
+#include <unordered_set>
+#include <mutex>
+#include <string>
 #include "MVKBuffer.h"
 #include "MVKCommandBuffer.h"
 #include "MVKCommandEncoderState.h"
@@ -183,8 +186,50 @@ static bool mayDisableArgumentBuffers(MVKDevice* dev) {
 #endif
 }
 
-/** Selects an argument buffer mode for the given device descriptor layout. */
+static MVKArgumentBufferMode pickArgumentBufferModeImpl(MVKDevice* dev, const VkDescriptorSetLayoutCreateInfo* pCreateInfo);
+
+/**
+ * Kepler experiment: MVK_KEPLER_ARGBUF_OFF_TYPES is a comma-separated list of VkDescriptorType numbers
+ * whose presence in a set layout turns argument buffers off for that layout. Each distinct decision is logged.
+ */
 static MVKArgumentBufferMode pickArgumentBufferMode(MVKDevice* dev, const VkDescriptorSetLayoutCreateInfo* pCreateInfo) {
+	MVKArgumentBufferMode mode = pickArgumentBufferModeImpl(dev, pCreateInfo);
+	static uint64_t offTypes = []() {
+		uint64_t m = 0;
+		if (const char* e = getenv("MVK_KEPLER_ARGBUF_OFF_TYPES")) {
+			for (const char* c = e; *c; ) {
+				char* end; long v = strtol(c, &end, 10);
+				if (end == c) { c++; continue; }
+				if (v >= 0 && v < 64) { m |= 1ull << v; }
+				c = end;
+			}
+		}
+		return m;
+	}();
+	std::string types;
+	bool forcedOff = false;
+	for (uint32_t i = 0; i < pCreateInfo->bindingCount; i++) {
+		const VkDescriptorSetLayoutBinding& b = pCreateInfo->pBindings[i];
+		if (b.descriptorCount == 0) { continue; }
+		uint32_t t = (uint32_t)b.descriptorType;
+		if (t < 64 && (offTypes & (1ull << t))) { forcedOff = true; }
+		types += std::to_string(b.binding) + ":" + std::to_string(t) + "x" + std::to_string(b.descriptorCount) + "/" + std::to_string(b.stageFlags) + " ";
+	}
+	if (forcedOff) { mode = MVKArgumentBufferMode::Off; }
+	if (dev->getPhysicalDevice()->isUsingMetalArgumentBuffers()) {
+		static std::mutex mtx; static std::unordered_set<std::string> seen;
+		std::string key = types + (mode == MVKArgumentBufferMode::Off ? "OFF" : "ARGBUF");
+		std::lock_guard<std::mutex> lock(mtx);
+		if (seen.insert(key).second) {
+			fprintf(stderr, "[mvk-kepler-argbuf] set layout flags 0x%x bindings [ %s] -> %s%s\n", pCreateInfo->flags, types.c_str(),
+					mode == MVKArgumentBufferMode::Off ? "OFF" : "ARGBUF", forcedOff ? " (forced by MVK_KEPLER_ARGBUF_OFF_TYPES)" : "");
+		}
+	}
+	return mode;
+}
+
+/** Selects an argument buffer mode for the given device descriptor layout. */
+static MVKArgumentBufferMode pickArgumentBufferModeImpl(MVKDevice* dev, const VkDescriptorSetLayoutCreateInfo* pCreateInfo) {
 	MVKArgumentBufferMode mode = pickArgumentBufferMode(dev);
 	if (mode == MVKArgumentBufferMode::Off) // The following checks only switch argument buffers off, so we can skip them if they're already off.
 		return mode;

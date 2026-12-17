@@ -18,6 +18,7 @@
 
 #include "MVKInstance.h"
 #include "MVKDevice.h"
+#import <objc/message.h>
 #include "MVKQueue.h"
 #include "MVKSurface.h"
 #include "MVKBuffer.h"
@@ -2389,15 +2390,123 @@ static MVKPhysicalDeviceArgumentBufferSizes::Entry getArgumentBufferSize(id<MTLD
 	return res;
 }
 
+#pragma mark Lazy shader texture swizzle
+
+bool MVKDevice::shouldCompileShaderSwizzle() {
+	if (_physicalDevice->_metalFeatures.nativeTextureSwizzle) { return false; }
+	if (getenv("MVK_KEPLER_NO_SWIZZLE")) { return false; }
+	if (getenv("MVK_KEPLER_FORCE_SWIZZLE")) { return true; }
+	if (_shaderSwizzleViewCount.load() > 0) { return true; }
+	_hasPipelinesWithoutShaderSwizzle = true;
+	return false;
+}
+
+void MVKDevice::noteShaderSwizzleView(VkFormat vkFormat, const VkComponentMapping& swizzle, VkImageAspectFlags aspectMask) {
+	// MoltenVK adds a (R,0,0,1) swizzle to every depth/stencil view, because Metal leaves the GBA components of
+	// depth/stencil samples undefined while Vulkan requires 0,0,1. Shaders practically only read .r from such
+	// views, so this spec-conformance swizzle alone does not justify emulating swizzle in every shader.
+	auto isRorId = [](VkComponentSwizzle c) { return c == VK_COMPONENT_SWIZZLE_IDENTITY || c == VK_COMPONENT_SWIZZLE_R; };
+	if (mvkIsAnyFlagEnabled(aspectMask, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+		isRorId(swizzle.r) && swizzle.g == VK_COMPONENT_SWIZZLE_ZERO && swizzle.b == VK_COMPONENT_SWIZZLE_ZERO && swizzle.a == VK_COMPONENT_SWIZZLE_ONE) {
+		static std::atomic<bool> logged{false};
+		if ( !logged.exchange(true) ) {
+			MVKLogInfo("Ignoring the default depth/stencil (R,0,0,1) swizzle for lazy shader swizzle decisions (format %d). Set MVK_KEPLER_FORCE_SWIZZLE=1 for strict behavior.", vkFormat);
+		}
+		return;
+	}
+	uint32_t n = ++_shaderSwizzleViewCount;
+	if (n <= 8) {
+		MVKLogInfo("Image view needs shader texture swizzle (format %d, swizzle %d,%d,%d,%d). Subsequent pipelines will be compiled with swizzle emulation.",
+				   vkFormat, swizzle.r, swizzle.g, swizzle.b, swizzle.a);
+	}
+	if (_hasPipelinesWithoutShaderSwizzle.load() && n == 1) {
+		MVKLogWarn("An image view needing shader texture swizzle was created after pipelines were compiled without swizzle emulation. If such a view is sampled by those pipelines, colors may be incorrect.");
+	}
+}
+
+#pragma mark Legacy Metal driver probes
+// On unsupported hardware patched into newer macOS (e.g. OpenCore Legacy Patcher), the Metal
+// driver bundles are older than the OS. Feature decisions based on OS version are then wrong,
+// so probe what the actual driver implements.
+
+/** Returns the driver object behind Metal tool wrappers (e.g. the API validation layer), which forward or fake selectors. */
+static id mvkUnwrapMTLObject(id obj) {
+	SEL baseSel = NSSelectorFromString(@"baseObject");
+	for (int i = 0; i < 4 && obj && [obj respondsToSelector: baseSel]; i++) {
+		id base = ((id(*)(id, SEL))objc_msgSend)(obj, baseSel);
+		if ( !base || base == obj ) { break; }
+		obj = base;
+	}
+	return obj;
+}
+
+/** Returns whether the Metal compiler of this device accepts the given MSL version. */
+static bool mvkMTLDeviceSupportsMSLVersion(id<MTLDevice> mtlDev, MTLLanguageVersion mslVer) {
+	@autoreleasepool {
+		MTLCompileOptions* opts = [[MTLCompileOptions new] autorelease];
+		opts.languageVersion = mslVer;
+		NSError* err = nil;
+		id<MTLLibrary> lib = [mtlDev newLibraryWithSource: @"kernel void mvkProbe() {}" options: opts error: &err];
+		bool ok = (lib != nil);
+		[lib release];
+		return ok;
+	}
+}
+
+/** Returns false only if the driver explicitly reports that placement heaps are unsupported. */
+static bool mvkMTLDeviceReportsPlacementHeaps(id<MTLDevice> mtlDev) {
+	SEL sel = NSSelectorFromString(@"supportsPlacementHeaps");
+	id dev = mvkUnwrapMTLObject(mtlDev);
+	if ( ![dev respondsToSelector: sel] ) { return true; }
+	return ((BOOL(*)(id, SEL))objc_msgSend)(dev, sel);
+}
+
+/** Returns whether the render and compute encoders of this driver implement the attributeStride: calls. */
+static bool mvkMTLDeviceEncodersSupportAttributeStride(id<MTLDevice> mtlDev) {
+	@autoreleasepool {
+		id<MTLCommandQueue> q = [[mtlDev newCommandQueue] autorelease];
+		id<MTLCommandBuffer> cb = [q commandBuffer];
+		MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: MTLPixelFormatRGBA8Unorm width: 1 height: 1 mipmapped: NO];
+		td.usage = MTLTextureUsageRenderTarget;
+		td.storageMode = MTLStorageModePrivate;
+		id<MTLTexture> tex = [[mtlDev newTextureWithDescriptor: td] autorelease];
+		MTLRenderPassDescriptor* rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+		rpd.colorAttachments[0].texture = tex;
+		rpd.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+		rpd.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+		id<MTLRenderCommandEncoder> rce = [cb renderCommandEncoderWithDescriptor: rpd];
+		id rceBase = mvkUnwrapMTLObject(rce);
+		bool ok = ([rceBase respondsToSelector: @selector(setVertexBuffer:offset:attributeStride:atIndex:)] &&
+				   [rceBase respondsToSelector: @selector(setVertexBufferOffset:attributeStride:atIndex:)] &&
+				   [rceBase respondsToSelector: @selector(setVertexBytes:length:attributeStride:atIndex:)]);
+		[rce endEncoding];
+		if (ok) {
+			id<MTLComputeCommandEncoder> cce = [cb computeCommandEncoder];
+			id cceBase = mvkUnwrapMTLObject(cce);
+			ok = ([cceBase respondsToSelector: @selector(setBuffer:offset:attributeStride:atIndex:)] &&
+				  [cceBase respondsToSelector: @selector(setBufferOffset:attributeStride:atIndex:)] &&
+				  [cceBase respondsToSelector: @selector(setBytes:length:attributeStride:atIndex:)]);
+			[cce endEncoding];
+		}
+		return ok;
+	}
+}
+
 void MVKPhysicalDevice::initMTLDevice() {
 #if MVK_MACOS
 	// Apple Silicon will respond false to isLowPower, but never hits it.
 	_hasUnifiedMemory = _mtlDevice.hasUnifiedMemory;
 
 #if !MVK_MACCAT
-	if ([_mtlDevice respondsToSelector: @selector(setShouldMaximizeConcurrentCompilation:)]) {
-		[_mtlDevice setShouldMaximizeConcurrentCompilation: getMVKConfig().shouldMaximizeConcurrentCompilation];
-		MVKLogInfoIf(getMVKConfig().debugMode, "maximumConcurrentCompilationTaskCount %lu", _mtlDevice.maximumConcurrentCompilationTaskCount);
+	if ([mvkUnwrapMTLObject(_mtlDevice) respondsToSelector: @selector(setShouldMaximizeConcurrentCompilation:)]) {
+		// Wrappers such as the Metal API validation layer can claim support that the underlying
+		// legacy driver (e.g. Kepler under OpenCore Legacy Patcher) does not actually implement.
+		@try {
+			[_mtlDevice setShouldMaximizeConcurrentCompilation: getMVKConfig().shouldMaximizeConcurrentCompilation];
+			MVKLogInfoIf(getMVKConfig().debugMode, "maximumConcurrentCompilationTaskCount %lu", _mtlDevice.maximumConcurrentCompilationTaskCount);
+		} @catch (NSException* ex) {
+			MVKLogInfo("Metal device does not implement setShouldMaximizeConcurrentCompilation: (%s).", ex.reason.UTF8String);
+		}
 	}
 #endif
 
@@ -2464,10 +2573,18 @@ void MVKPhysicalDevice::initMetalFeatures() {
 	                     ? cfgUseMTLHeap == MVK_CONFIG_USE_MTLHEAP_ALWAYS
 	                     : cfgUseMTLHeap != MVK_CONFIG_USE_MTLHEAP_NEVER);
 	_metalFeatures.placementHeaps = allowMTLHeap && (supportsMTLGPUFamily(Apple2) || supportsMTLGPUFamily(Mac2));
+	if (_metalFeatures.placementHeaps && !mvkMTLDeviceReportsPlacementHeaps(_mtlDevice)) {
+		MVKLogInfo("%s: Metal driver does not support placement heaps. Disabling MTLHeap use.", _properties.deviceName);
+		_metalFeatures.placementHeaps = false;
+	}
 	_metalFeatures.multisampleArrayTextures = !MVK_TVOS || mvkOSVersionIsAtLeast(16.0);
 
 	// Dynamic vertex stride needs to have everything aligned - compiled with support for vertex stride calls, and supported by both runtime OS and GPU.
 	_metalFeatures.dynamicVertexStride = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Apple4) || supportsMTLGPUFamily(Mac2));
+	if (_metalFeatures.dynamicVertexStride && !mvkMTLDeviceEncodersSupportAttributeStride(_mtlDevice)) {
+		MVKLogInfo("%s: Metal driver does not implement dynamic vertex stride. VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE will be emulated with static pipeline strides.", _properties.deviceName);
+		_metalFeatures.dynamicVertexStride = false;
+	}
 	_metalFeatures.nativeTextureAtomics = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Metal3) || supportsMTLGPUFamily(Apple6) || supportsMTLGPUFamily(Mac2));
 
 	_metalFeatures.renderLinearTextures = _gpuCapabilities.supportsRenderLinearTextures;
@@ -2628,6 +2745,30 @@ void MVKPhysicalDevice::initMetalFeatures() {
 		setMSLVersion(2, 4);
 	}
 
+	// Step the MSL version down until the device's Metal compiler accepts it.
+	{
+		static const struct { MTLLanguageVersion ver; uint32_t maj, min; } mslFallbacks[] = {
+#if MVK_XCODE_26
+			{ MTLLanguageVersion4_0, 4, 0 },
+#endif
+#if MVK_XCODE_16
+			{ MTLLanguageVersion3_2, 3, 2 },
+#endif
+			{ MTLLanguageVersion3_1, 3, 1 },
+			{ MTLLanguageVersion3_0, 3, 0 },
+			{ MTLLanguageVersion2_4, 2, 4 },
+		};
+		size_t idx = 0;
+		while (idx < std::size(mslFallbacks) && mslFallbacks[idx].ver != _metalFeatures.mslVersionEnum) { idx++; }
+		while (idx + 1 < std::size(mslFallbacks) && !mvkMTLDeviceSupportsMSLVersion(_mtlDevice, mslFallbacks[idx].ver)) {
+			MVKLogInfo("%s: Metal compiler does not accept MSL %u.%u. Falling back to MSL %u.%u.", _properties.deviceName,
+					   mslFallbacks[idx].maj, mslFallbacks[idx].min, mslFallbacks[idx + 1].maj, mslFallbacks[idx + 1].min);
+			idx++;
+			_metalFeatures.mslVersionEnum = mslFallbacks[idx].ver;
+			setMSLVersion(mslFallbacks[idx].maj, mslFallbacks[idx].min);
+		}
+	}
+
 	_metalFeatures.programmableSamplePositions = _mtlDevice.areProgrammableSamplePositionsSupported;
 	_metalFeatures.rasterOrderGroups = _mtlDevice.areRasterOrderGroupsSupported;
 	_metalFeatures.pullModelInterpolation = _mtlDevice.supportsPullModelInterpolation;
@@ -2701,6 +2842,18 @@ void MVKPhysicalDevice::initMetalFeatures() {
 													_metalFeatures.argumentBuffersTier >= MTLArgumentBuffersTier2);
 
 	_isUsingMetalArgumentBuffers = _metalFeatures.descriptorSetArgumentBuffers && getMVKConfig().useMetalArgumentBuffers;
+
+	// Legacy NVIDIA Mac1 (Kepler) drivers, e.g. under OpenCore Legacy Patcher, fail command buffers with
+	// kIOAccelCommandBufferCallbackErrorInvalidResource whenever descriptor sets use Metal argument buffers,
+	// even sets that only contain uniform buffers. Use discrete resource binding there.
+	if (_isUsingMetalArgumentBuffers && isNVIDIAGPU() && isMacGPUFamily1() && !supportsMTLGPUFamily(Mac2)) {
+		if (getenv("MVK_KEPLER_FORCE_ARGBUF")) {
+			MVKLogInfo("%s: keeping Metal argument buffers because MVK_KEPLER_FORCE_ARGBUF is set.", _properties.deviceName);
+		} else {
+			MVKLogInfo("%s: legacy NVIDIA Mac1 driver fails with Metal argument buffers. Using discrete resource binding for descriptor sets.", _properties.deviceName);
+			_isUsingMetalArgumentBuffers = false;
+		}
+	}
 
 #define checkSupportsMTLCounterSamplingPoint(mtlSP, mvkSP)  \
 	if ([_mtlDevice supportsCounterSampling: MTLCounterSamplingPointAt ##mtlSP ##Boundary]) {  \

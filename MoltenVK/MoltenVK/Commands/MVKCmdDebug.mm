@@ -17,6 +17,8 @@
  */
 
 #include "MVKCmdDebug.h"
+void mvkPassTimingMarker(const char* name, id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cb);
+
 #include "MVKCommandBuffer.h"
 #include "MVKCommandPool.h"
 
@@ -43,6 +45,7 @@ MVKCmdDebugMarker::~MVKCmdDebugMarker() {
 // If a renderpass is active, push on the render command encoder, otherwise push on the command buffer.
 void MVKCmdDebugMarkerBegin::encode(MVKCommandEncoder* cmdEncoder) {
 	id<MTLRenderCommandEncoder> mtlCmdEnc = cmdEncoder->_mtlRenderEncoder;
+	mvkPassTimingMarker(_markerName.UTF8String ?: "?", mtlCmdEnc, cmdEncoder->_mtlCmdBuffer);
 	if (mtlCmdEnc) {
 		[mtlCmdEnc pushDebugGroup: _markerName];
 	} else {
@@ -60,6 +63,7 @@ VkResult MVKCmdDebugMarkerEnd::setContent(MVKCommandBuffer* cmdBuff) { return VK
 // If a renderpass is active, pop from the render command encoder, otherwise pop from the command buffer.
 void MVKCmdDebugMarkerEnd::encode(MVKCommandEncoder* cmdEncoder) {
 	id<MTLRenderCommandEncoder> mtlCmdEnc = cmdEncoder->_mtlRenderEncoder;
+	mvkPassTimingMarker(nullptr, mtlCmdEnc, cmdEncoder->_mtlCmdBuffer);
 	if (mtlCmdEnc) {
 		[mtlCmdEnc popDebugGroup];
 	} else {

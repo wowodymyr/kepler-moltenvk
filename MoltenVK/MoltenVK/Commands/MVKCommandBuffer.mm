@@ -17,6 +17,7 @@
  */
 
 #include "MVKCommandBuffer.h"
+void mvkKeplerStatsRenderPass(MTLRenderPassDescriptor* rpd, bool isTransfer);
 #include "MVKFramebuffer.h"
 #include "MVKCommandPool.h"
 #include "MVKQueue.h"
@@ -403,6 +404,242 @@ void MVKCommandBuffer::recordTimestampCommand() {
 void MVKCommandBuffer::recordBindPipeline(MVKCmdBindPipeline* mvkBindPipeline) {
 	_lastTessellationPipeline = mvkBindPipeline->isTessellationPipeline() ? mvkBindPipeline : nullptr;
 }
+
+
+#pragma mark -
+#pragma mark Kepler per-pass GPU timing (MVK_KEPLER_PASS_TIMING=1)
+
+// Diagnostic only. Samples Metal GPU counters (timestamp, stage utilization, statistics) at the start
+// and end of every Metal render encoder and at every Vulkan debug label boundary inside it, then
+// aggregates GPU cost per label and prints a report to stderr every 5 seconds.
+
+#include <string>
+#include <unordered_map>
+#include <mach/mach_time.h>
+
+namespace {
+
+struct MVKPassTiming {
+	struct Seg { void* mtlCmdBuff; uint32_t idx; std::string label; };
+	struct Agg { double gpuTicks = 0; double totCyc = 0, vtxCyc = 0, fragCyc = 0, rtCyc = 0, vInv = 0, fInv = 0, fPass = 0; uint64_t n = 0; };
+
+	bool enabled = getenv("MVK_KEPLER_PASS_TIMING") != nullptr;
+	bool ready = false;
+	id<MTLCounterSampleBuffer> bufs[3] = { nil, nil, nil };	// timestamp, stageutilization, statistic
+	uint32_t cap = 0;
+	uint32_t next = 0;
+	double nsPerTick = 1.0;
+	std::mutex lock;
+	std::vector<Seg> pending;
+	std::unordered_map<std::string, Agg> agg;
+	double windowStart = 0;
+	uint64_t frames = 0;
+
+	static double nowSec() {
+		static mach_timebase_info_data_t tb;
+		if ( !tb.denom ) { mach_timebase_info(&tb); }
+		return mach_absolute_time() * (double)tb.numer / tb.denom / 1e9;
+	}
+
+	void init(id<MTLDevice> dev) {
+		if (ready || !enabled) { return; }
+		ready = true;
+		if ( ![dev supportsCounterSampling: MTLCounterSamplingPointAtDrawBoundary] ) {
+			fprintf(stderr, "[mvk-pass-timing] device does not support draw-boundary counter sampling\n");
+			enabled = false; return;
+		}
+		const char* names[3] = { "timestamp", "stageutilization", "statistic" };
+		for (uint32_t c : { 32768u, 8192u, 2048u }) {
+			bool ok = true;
+			for (int i = 0; i < 3; i++) {
+				id<MTLCounterSet> set = nil;
+				for (id<MTLCounterSet> cs in dev.counterSets) { if ([cs.name isEqualToString: @(names[i])]) { set = cs; } }
+				if ( !set ) { if (i == 0) { ok = false; } continue; }
+				MTLCounterSampleBufferDescriptor* d = [[MTLCounterSampleBufferDescriptor new] autorelease];
+				d.counterSet = set; d.storageMode = MTLStorageModeShared; d.sampleCount = c;
+				NSError* err = nil;
+				[bufs[i] release];
+				bufs[i] = [dev newCounterSampleBufferWithDescriptor: d error: &err];
+				if ( !bufs[i] && i == 0 ) { ok = false; }
+			}
+			if (ok) { cap = c; break; }
+		}
+		if ( !cap ) { fprintf(stderr, "[mvk-pass-timing] could not create counter sample buffers\n"); enabled = false; return; }
+		// Correlate GPU timestamp ticks with CPU nanoseconds.
+		MTLTimestamp c0 = 0, g0 = 0, c1 = 0, g1 = 0;
+		[dev sampleTimestamps: &c0 gpuTimestamp: &g0];
+		usleep(100000);
+		[dev sampleTimestamps: &c1 gpuTimestamp: &g1];
+		if (g1 > g0 && c1 > c0) { nsPerTick = (double)(c1 - c0) / (double)(g1 - g0); }
+		fprintf(stderr, "[mvk-pass-timing] enabled: %u samples, stageutilization %s, statistic %s, %.4f ns/tick\n",
+				cap, bufs[1] ? "yes" : "no", bufs[2] ? "yes" : "no", nsPerTick);
+	}
+
+	void sample(id<MTLRenderCommandEncoder> enc, uint32_t idx) {
+		for (int i = 0; i < 3; i++) {
+			if (bufs[i]) { [enc sampleCountersInBuffer: bufs[i] atSampleIndex: idx withBarrier: YES]; }
+		}
+	}
+
+	// Encoding-side state (encoding happens on the submitting thread).
+	struct Open { bool active = false; uint32_t idx = 0; std::string label; };
+	static thread_local Open open;
+	static thread_local std::vector<std::string> markers;
+	static thread_local std::string passName;
+
+	static thread_local std::string pipeLabel;
+	static thread_local void* lastCmdBuff;
+	static thread_local uint32_t passIndex;
+
+	std::string currentLabel() {
+		std::string l = markers.empty() ? std::string("") : markers.back() + " ";
+		l += pipeLabel.empty() ? std::string("(no pipeline)") : pipeLabel;
+		return l + " @ " + passName;
+	}
+
+	void openSeg(id<MTLRenderCommandEncoder> enc) {
+		if ( !enabled || !enc ) { return; }
+		uint32_t idx;
+		{ std::lock_guard<std::mutex> lk(lock); idx = next; next = (next + 2) % cap; }
+		sample(enc, idx);
+		open.active = true; open.idx = idx; open.label = currentLabel();
+	}
+
+	void closeSeg(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cb) {
+		if ( !enabled || !enc || !open.active ) { return; }
+		sample(enc, open.idx + 1);
+		open.active = false;
+		std::lock_guard<std::mutex> lk(lock);
+		pending.push_back({ (void*)cb, open.idx, open.label });
+	}
+
+	static bool valid(uint64_t v) { return v != MTLCounterErrorValue; }
+
+	void completed(id<MTLCommandBuffer> cb) {
+		if ( !enabled ) { return; }
+		std::lock_guard<std::mutex> lk(lock);
+		for (size_t i = 0; i < pending.size(); ) {
+			Seg& sg = pending[i];
+			if (sg.mtlCmdBuff != (void*)cb) { i++; continue; }
+			NSRange rng = NSMakeRange(sg.idx, 2);
+			Agg& a = agg[sg.label];
+			a.n++;
+			NSData* ts = [bufs[0] resolveCounterRange: rng];
+			if (ts.length >= 2 * sizeof(MTLCounterResultTimestamp)) {
+				auto* t = (const MTLCounterResultTimestamp*)ts.bytes;
+				if (valid(t[0].timestamp) && valid(t[1].timestamp) && t[1].timestamp >= t[0].timestamp) { a.gpuTicks += t[1].timestamp - t[0].timestamp; }
+			}
+			if (bufs[1]) {
+				NSData* su = [bufs[1] resolveCounterRange: rng];
+				if (su.length >= 2 * sizeof(MTLCounterResultStageUtilization)) {
+					auto* u = (const MTLCounterResultStageUtilization*)su.bytes;
+					auto d = [](uint64_t x, uint64_t y) { return (valid(x) && valid(y) && y >= x) ? (double)(y - x) : 0.0; };
+					a.totCyc += d(u[0].totalCycles, u[1].totalCycles);
+					a.vtxCyc += d(u[0].vertexCycles, u[1].vertexCycles);
+					a.fragCyc += d(u[0].fragmentCycles, u[1].fragmentCycles);
+					a.rtCyc += d(u[0].renderTargetCycles, u[1].renderTargetCycles);
+				}
+			}
+			if (bufs[2]) {
+				NSData* st = [bufs[2] resolveCounterRange: rng];
+				if (st.length >= 2 * sizeof(MTLCounterResultStatistic)) {
+					auto* q = (const MTLCounterResultStatistic*)st.bytes;
+					auto d = [](uint64_t x, uint64_t y) { return (valid(x) && valid(y) && y >= x) ? (double)(y - x) : 0.0; };
+					a.vInv += d(q[0].vertexInvocations, q[1].vertexInvocations);
+					a.fInv += d(q[0].fragmentInvocations, q[1].fragmentInvocations);
+					a.fPass += d(q[0].fragmentsPassed, q[1].fragmentsPassed);
+				}
+			}
+			pending[i] = pending.back(); pending.pop_back();
+		}
+		// Drop stale entries whose sample slots may already have been reused.
+		if (pending.size() > cap / 4) { pending.erase(pending.begin(), pending.begin() + pending.size() / 2); }
+		report();
+	}
+
+	void countFrame() { if (enabled) { std::lock_guard<std::mutex> lk(lock); frames++; } }
+
+	void report() {
+		double now = nowSec();
+		if (windowStart == 0) { windowStart = now; return; }
+		double win = now - windowStart;
+		if (win < 5.0) { return; }
+		double fr = frames ? (double)frames : 1.0;
+		std::vector<std::pair<std::string, Agg>> v(agg.begin(), agg.end());
+		std::sort(v.begin(), v.end(), [](auto& x, auto& y) { return x.second.gpuTicks > y.second.gpuTicks; });
+		double totTicks = 0; for (auto& e : v) { totTicks += e.second.gpuTicks; }
+		fprintf(stderr, "[mvk-pass-timing] ==== %.1fs, %.1f fps, measured GPU time %.2f ms/frame ====\n", win, frames / win, totTicks * nsPerTick / 1e6 / fr);
+		fprintf(stderr, "[mvk-pass-timing] %7s %6s %6s %6s %6s %10s %10s %10s  %s\n", "ms/frm", "share", "vtx%", "frag%", "rt%", "vtxInv/f", "fragInv/f", "fragPass/f", "label @ pass");
+		int shown = 0;
+		for (auto& e : v) {
+			if (shown++ >= 20) { break; }
+			const Agg& a = e.second;
+			double tc = a.totCyc > 0 ? a.totCyc : 1.0;
+			fprintf(stderr, "[mvk-pass-timing] %7.2f %5.1f%% %5.1f%% %5.1f%% %5.1f%% %10.0f %10.0f %10.0f  %s (x%.1f/f)\n",
+					a.gpuTicks * nsPerTick / 1e6 / fr, totTicks > 0 ? 100.0 * a.gpuTicks / totTicks : 0.0,
+					100.0 * a.vtxCyc / tc, 100.0 * a.fragCyc / tc, 100.0 * a.rtCyc / tc,
+					a.vInv / fr, a.fInv / fr, a.fPass / fr, e.first.c_str(), a.n / fr);
+		}
+		agg.clear(); frames = 0; windowStart = now;
+	}
+};
+
+thread_local MVKPassTiming::Open MVKPassTiming::open;
+thread_local std::vector<std::string> MVKPassTiming::markers;
+thread_local std::string MVKPassTiming::passName;
+thread_local std::string MVKPassTiming::pipeLabel;
+thread_local void* MVKPassTiming::lastCmdBuff = nullptr;
+thread_local uint32_t MVKPassTiming::passIndex = 0;
+
+MVKPassTiming& mvkPassTiming() { static MVKPassTiming pt; return pt; }
+std::atomic<uintptr_t> mvkPassTimingFrameNumber{1};
+
+NSString* mvkPassAttachmentName(MTLRenderPassAttachmentDescriptor* att) {
+	id<MTLTexture> t = att.texture;
+	if ( !t ) { return nil; }
+	NSString* nm = t.label.length ? t.label : @"unnamed";
+	return [NSString stringWithFormat: @"%@ %lux%lu", nm, (unsigned long)t.width, (unsigned long)t.height];
+}
+
+}	// namespace
+
+void mvkPassTimingBeginEncoder(id<MTLDevice> dev, id<MTLRenderCommandEncoder> enc, MTLRenderPassDescriptor* rpd, id<MTLCommandBuffer> cb) {
+	auto& pt = mvkPassTiming();
+	if ( !pt.enabled ) { return; }
+	pt.init(dev);
+	if ( !pt.enabled ) { return; }
+	if (MVKPassTiming::lastCmdBuff != (void*)mvkPassTimingFrameNumber.load()) { MVKPassTiming::lastCmdBuff = (void*)mvkPassTimingFrameNumber.load(); MVKPassTiming::passIndex = 0; }
+	@autoreleasepool {
+		NSString* nm = mvkPassAttachmentName(rpd.colorAttachments[0]);
+		if ( !nm ) { nm = [@"depth-only " stringByAppendingString: mvkPassAttachmentName(rpd.depthAttachment) ?: @"?"]; }
+		MVKPassTiming::passName = std::string("pass#") + std::to_string(MVKPassTiming::passIndex++) + " " + nm.UTF8String;
+	}
+	pt.openSeg(enc);
+}
+
+void mvkPassTimingEndEncoder(id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cb) { mvkPassTiming().closeSeg(enc, cb); }
+
+void mvkPassTimingMarker(const char* name, id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cb) {
+	auto& pt = mvkPassTiming();
+	if ( !pt.enabled ) { return; }
+	if (enc) { pt.closeSeg(enc, cb); }
+	if (name) { MVKPassTiming::markers.push_back(name); }
+	else if ( !MVKPassTiming::markers.empty() ) { MVKPassTiming::markers.pop_back(); }
+	if (enc) { pt.openSeg(enc); }
+}
+
+void mvkPassTimingPipeline(const std::string& label, id<MTLRenderCommandEncoder> enc, id<MTLCommandBuffer> cb) {
+	auto& pt = mvkPassTiming();
+	if ( !pt.enabled || MVKPassTiming::pipeLabel == label ) { return; }
+	if (enc) { pt.closeSeg(enc, cb); }
+	MVKPassTiming::pipeLabel = label;
+	if (enc) { pt.openSeg(enc); }
+}
+
+void mvkPassTimingCompleted(id<MTLCommandBuffer> cb) { mvkPassTiming().completed(cb); }
+void mvkPassTimingFrame() { mvkPassTiming().countFrame(); mvkPassTimingFrameNumber++; }
+bool mvkPassTimingEnabled() { return mvkPassTiming().enabled; }
+bool mvkKeplerSignposts() { static bool e = getenv("MVK_KEPLER_SIGNPOSTS") != nullptr; return e; }
 
 
 #pragma mark -
@@ -835,9 +1072,16 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
 		[mtlRPDesc setSamplePositions: sampPosns.data() count: sampPosns.size()];
 	}
 
+    mvkKeplerStatsRenderPass(mtlRPDesc, false);
     _mtlRenderEncoder = [_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
 	retainIfImmediatelyEncoding(_mtlRenderEncoder);
 	_cmdBuffer->setMetalObjectLabel(_mtlRenderEncoder, getMTLRenderCommandEncoderName(cmdUse));
+	mvkPassTimingBeginEncoder(getMTLDevice(), _mtlRenderEncoder, mtlRPDesc, _mtlCmdBuffer);
+	if (mvkKeplerSignposts()) {
+		[_mtlRenderEncoder insertDebugSignpost: [NSString stringWithFormat: @"begin %@ %lux%lu", mtlRPDesc.colorAttachments[0].texture.label ?: @"tex",
+			(unsigned long)mtlRPDesc.colorAttachments[0].texture.width, (unsigned long)mtlRPDesc.colorAttachments[0].texture.height]];
+		if (auto* gp = getGraphicsPipeline()) { [_mtlRenderEncoder insertDebugSignpost: @(gp->_keplerLabel.c_str())]; }
+	}
 	getState().beginGraphicsEncoding(getSampleCount());
 
 	encodeBarrierWaits(cmdUse);
@@ -893,6 +1137,8 @@ uint32_t MVKCommandEncoder::getFramebufferLayerCount() {
 void MVKCommandEncoder::bindPipeline(VkPipelineBindPoint pipelineBindPoint, MVKPipeline* pipeline) {
     switch (pipelineBindPoint) {
         case VK_PIPELINE_BIND_POINT_GRAPHICS:
+            if (mvkPassTimingEnabled()) { mvkPassTimingPipeline(static_cast<MVKGraphicsPipeline*>(pipeline)->_keplerLabel, _mtlRenderEncoder, _mtlCmdBuffer); }
+            if (mvkKeplerSignposts() && _mtlRenderEncoder) { [_mtlRenderEncoder insertDebugSignpost: @(static_cast<MVKGraphicsPipeline*>(pipeline)->_keplerLabel.c_str())]; }
             _state.bindGraphicsPipeline(static_cast<MVKGraphicsPipeline*>(pipeline));
             static_cast<MVKGraphicsPipeline*>(pipeline)->wasBound(this);
             break;
@@ -1048,6 +1294,7 @@ void MVKCommandEncoder::endMetalRenderEncoding() {
 
 	if (_cmdBuffer->_hasStageCounterTimestampCommand) { [_mtlRenderEncoder updateFence: getStageCountersMTLFence() afterStages: MTLRenderStageFragment]; }
 	encodeBarrierUpdates();
+	mvkPassTimingEndEncoder(_mtlRenderEncoder, _mtlCmdBuffer);
 	endMetalEncoding(_mtlRenderEncoder);
 
 	getSubpass()->resolveUnresolvableAttachments(this, _attachments.contents());

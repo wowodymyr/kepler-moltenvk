@@ -27,13 +27,34 @@
 #endif
 
 
+#include <stdlib.h>
+#include <stdio.h>
+#include <math.h>
+
 @implementation CAMetalLayer (MoltenVK)
+
+/**
+ * Kepler mod: MVK_KEPLER_RENDER_SCALE (0.1 - 1.0) shrinks the surface extent that Vulkan apps are told to render at.
+ * Core Animation stretches the smaller drawable to the layer bounds. E.g. 0.5 on a Retina display renders at 1x (points).
+ */
+static CGFloat mvkKeplerRenderScale() {
+    static CGFloat scale = []() {
+        CGFloat s = 1.0;
+        if (const char* e = getenv("MVK_KEPLER_RENDER_SCALE")) {
+            double v = atof(e);
+            if (v >= 0.1 && v <= 1.0) { s = v; }
+            fprintf(stderr, "[mvk-info] MVK_KEPLER_RENDER_SCALE: rendering at %.3f of the natural surface size.\n", s);
+        }
+        return s;
+    }();
+    return scale;
+}
 
 -(CGSize) naturalDrawableSizeMVK {
     CGSize drawSize = self.bounds.size;
-    CGFloat scaleFactor = self.contentsScale;
-    drawSize.width *= scaleFactor;
-    drawSize.height *= scaleFactor;
+    CGFloat scaleFactor = self.contentsScale * mvkKeplerRenderScale();
+    drawSize.width = MAX(1.0, floor(drawSize.width * scaleFactor));
+    drawSize.height = MAX(1.0, floor(drawSize.height * scaleFactor));
     return drawSize;
 }
 

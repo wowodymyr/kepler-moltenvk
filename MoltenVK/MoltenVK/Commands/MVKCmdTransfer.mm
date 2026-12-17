@@ -17,6 +17,7 @@
  */
 
 #include "MVKCmdTransfer.h"
+void mvkKeplerStatsRenderPass(MTLRenderPassDescriptor* rpd, bool isTransfer);
 #include "MVKCommandBuffer.h"
 #include "MVKCommandPool.h"
 #include "MVKCommandEncodingPool.h"
@@ -649,6 +650,7 @@ void MVKCmdBlitImage<N>::encode(MVKCommandEncoder* cmdEncoder, MVKCommandUse com
                     mtlDepthAttDesc.slice = mvkIBR.region.dstSubresource.baseArrayLayer + layIdx;
                     mtlStencilAttDesc.slice = mvkIBR.region.dstSubresource.baseArrayLayer + layIdx;
                 }
+                mvkKeplerStatsRenderPass(mtlRPD, true);
                 id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPD];
 				cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mvkMTLRenderCommandEncoderLabel(commandUse));
 
@@ -946,6 +948,7 @@ void MVKCmdResolveImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
 				_dstImage->getLayerCount() - rslvSlice.dstSubresource.baseArrayLayer :
 				rslvSlice.dstSubresource.layerCount;
 		}
+		mvkKeplerStatsRenderPass(mtlRPD, true);
 		id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPD];
 		cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mvkMTLRenderCommandEncoderLabel(kMVKCommandUseResolveImage));
 
@@ -1646,6 +1649,7 @@ void MVKCmdClearImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
                                                      ? (_image->getLayerCount() - layerStart)
                                                      : layerCnt);
 
+                mvkKeplerStatsRenderPass(mtlRPDesc, true);
                 id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
 				cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mtlRendEncName);
 
@@ -1665,6 +1669,7 @@ void MVKCmdClearImage<N>::encode(MVKCommandEncoder* cmdEncoder) {
                         mtlRPSADesc.slice = layer;
                     }
 
+                    mvkKeplerStatsRenderPass(mtlRPDesc, true);
                     id<MTLRenderCommandEncoder> mtlRendEnc = [cmdEncoder->_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
 					cmdEncoder->_cmdBuffer->setMetalObjectLabel(mtlRendEnc, mtlRendEncName);
 

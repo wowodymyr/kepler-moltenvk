@@ -800,6 +800,16 @@ static void bindVertexBuffersTemplate(id<MTLCommandEncoder> encoder,
 	MVKGraphicsPipeline* pipeline = vkState._pipeline;
 	for (size_t vkidx : pipeline->getVkVertexBuffers()) {
 		const auto& buffer = vkState._vertexBuffers[vkidx];
+		if constexpr (!DynamicStride) {
+			if (pipeline->isVertexStrideEmulated() && buffer.stride && buffer.stride != pipeline->getEmulatedVertexStride(vkidx)) {
+				static uint32_t mismatchLogCount = 0;
+				if (mismatchLogCount < 16) {
+					mismatchLogCount++;
+					MVKBaseObject::reportMessage(pipeline, MVK_CONFIG_LOG_LEVEL_WARNING, "Emulated dynamic vertex stride mismatch on binding %zu: bound stride %u, pipeline stride %u. Rendering may be incorrect.",
+							   vkidx, buffer.stride, pipeline->getEmulatedVertexStride(vkidx));
+				}
+			}
+		}
 		uint32_t idx = pipeline->getMetalBufferIndexForVertexAttributeBinding(static_cast<uint32_t>(vkidx));
 		bindVertexBuffer<DynamicStride>(encoder, buffer.mtlBuffer, buffer.offset, buffer.stride,
 		                                idx, exists, bindings, binder);

@@ -116,6 +116,7 @@ MVKMTLFunction MVKShaderLibrary::getMTLFunction(const VkSpecializationInfo* pSpe
 
 			uint64_t startTime = pShaderFeedback ? mvkGetTimestamp() : getPerformanceTimestamp();
 			id<MTLFunction> mtlFunc = [[lib newFunctionWithName: mtlFuncName] autorelease];
+			if (mtlFunc && lib.label) { mtlFunc.label = lib.label; }
 			addPerformanceInterval(getPerformanceStats().shaderCompilation.functionRetrieval, startTime);
 			if (pShaderFeedback) {
 				if (mtlFunc) {
@@ -244,6 +245,22 @@ void MVKShaderLibrary::compileLibrary(const string& msl,
 	_mtlLibrary = slc->newMTLLibrary(nsSrc, _shaderConversionResultInfo, macro_def);	// retained
 	[nsSrc release];														// release temp string
 	slc->destroy();
+
+	// Kepler diagnostics: dump MSL and label the library with its hash.
+	if ((getenv("MVK_KEPLER_PASS_TIMING") || getenv("MVK_KEPLER_SIGNPOSTS")) && _mtlLibrary) {
+		char hbuf[32];
+		snprintf(hbuf, sizeof(hbuf), "%08llx", (unsigned long long)(std::hash<std::string>{}(msl) & 0xffffffffull));
+		const char* home = getenv("HOME");
+		if (home) {
+			std::string dir = std::string(home) + "/mc-kepler/msl";
+			mkdir(dir.c_str(), 0755);
+			std::string path = dir + "/" + hbuf + ".metal";
+			if (access(path.c_str(), F_OK) != 0) {
+				if (FILE* f = fopen(path.c_str(), "w")) { fwrite(msl.data(), 1, msl.size(), f); fclose(f); }
+			}
+		}
+		_mtlLibrary.label = @(hbuf);
+	}
 }
 
 MVKShaderLibrary::MVKShaderLibrary(MVKVulkanAPIDeviceObject* owner,

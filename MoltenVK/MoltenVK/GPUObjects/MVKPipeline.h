@@ -316,6 +316,12 @@ public:
 	const MVKStaticBitSet<kMVKMaxBufferCount>& getVkVertexBuffers() const { return _vkVertexBuffers; }
 	/** Returns a list of the vertex buffers used by this pipeline by Metal buffer ID */
 	const MVKStaticBitSet<kMVKMaxBufferCount>& getMtlVertexBuffers() const { return _mtlVertexBuffers; }
+	/** Returns whether VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE was requested but is emulated with static strides. */
+	bool isVertexStrideEmulated() const { return _isVertexStrideEmulated; }
+	/** Kepler diagnostics: label built from the MSL hashes of the vertex and fragment functions. */
+	std::string _keplerLabel;
+	/** Returns the static stride baked into this pipeline for the Vulkan vertex binding, when stride is emulated. */
+	uint32_t getEmulatedVertexStride(size_t vkBinding) const { return _emulatedVertexStrides[vkBinding]; }
 	const VkViewport* getViewports() const { return _viewports; }
 	const VkRect2D* getScissors() const { return _scissors; }
 	const MTLSamplePosition* getSampleLocations() const { return _sampleLocations; }
@@ -386,6 +392,8 @@ protected:
 	std::unordered_map<uint32_t, id<MTLRenderPipelineState>> _multiviewMTLPipelineStates;
 	MVKStaticBitSet<kMVKMaxBufferCount> _vkVertexBuffers;
 	MVKStaticBitSet<kMVKMaxBufferCount> _mtlVertexBuffers;
+	uint32_t _emulatedVertexStrides[kMVKMaxBufferCount] = {};
+	bool _isVertexStrideEmulated = false;
 	MVKPipelineStageResourceInfo _stageResources[kMVKShaderStageFragment + 1] = {};
 
 	id<MTLComputePipelineState> _mtlTessVertexStageState = nil;

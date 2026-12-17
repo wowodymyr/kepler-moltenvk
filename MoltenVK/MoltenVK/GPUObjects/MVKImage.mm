@@ -2184,6 +2184,7 @@ VkResult MVKImageViewPlane::initSwizzledMTLPixelFormat(const VkImageViewCreateIn
 	bool useSwizzle = !mvkVkComponentMappingsMatch(_componentSwizzle, {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A});
 	_useNativeSwizzle = useSwizzle && getMetalFeatures().nativeTextureSwizzle;
 	_useShaderSwizzle = useSwizzle && !getMetalFeatures().nativeTextureSwizzle;
+	if (_useShaderSwizzle) { getDevice()->noteShaderSwizzleView(pCreateInfo->format, _componentSwizzle, aspectMask); }
 	return VK_SUCCESS;
 }
 

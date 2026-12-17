@@ -75,6 +75,73 @@ static inline VkResult execute(MVKQueueSubmission* qSubmit) { @autoreleasepool {
 // Submissions to the execution queue are wrapped in a dedicated autoreleasepool.
 // Relying on the dispatch queue to find time to drain the autoreleasepool can
 // result in significant memory creep under heavy workloads.
+void mvkPassTimingCompleted(id<MTLCommandBuffer> cb);
+void mvkPassTimingFrame();
+bool mvkPassTimingEnabled();
+
+#pragma mark Kepler diagnostics (MVK_KEPLER_STATS=1)
+
+#include <atomic>
+#include <mach/mach_time.h>
+
+namespace {
+struct MVKKeplerStats {
+	bool enabled = getenv("MVK_KEPLER_STATS") != nullptr;
+	std::atomic<uint64_t> vkSubmits{0}, vkPresents{0}, mtlCmdBuffs{0}, renderPasses{0}, loads{0}, stores{0}, clears{0}, loadBytes{0}, storeBytes{0}, transferPasses{0};
+	std::mutex lock;
+	double busy = 0, lastEnd = 0, windowStart = 0;
+
+	static double nowSec() {
+		static mach_timebase_info_data_t tb;
+		if ( !tb.denom ) { mach_timebase_info(&tb); }
+		return mach_absolute_time() * (double)tb.numer / tb.denom / 1e9;
+	}
+
+	void addGPUInterval(double start, double end) {
+		if (end <= start) { return; }
+		std::lock_guard<std::mutex> lk(lock);
+		double s = std::max(start, lastEnd);
+		if (end > s) { busy += end - s; }
+		lastEnd = std::max(lastEnd, end);
+		double now = nowSec();
+		if (windowStart == 0) { windowStart = now; return; }
+		double win = now - windowStart;
+		if (win >= 5.0) {
+			double frames = std::max<double>(1.0, (double)vkPresents.load());
+			fprintf(stderr, "[mvk-kepler-stats] %.1fs: vkQueueSubmit %.1f/s, present %.1f/s, MTLCommandBuffers %.1f/s, GPU busy %.1f%%\n",
+					win, vkSubmits.exchange(0) / win, vkPresents.load() / win, mtlCmdBuffs.exchange(0) / win, 100.0 * busy / win);
+			fprintf(stderr, "[mvk-kepler-stats]   per frame: render passes %.1f (+%.1f transfer), attachment loads %.1f (%.1f MB), stores %.1f (%.1f MB), clears %.1f\n",
+					renderPasses.exchange(0) / frames, transferPasses.exchange(0) / frames, loads.exchange(0) / frames, loadBytes.exchange(0) / frames / 1048576.0,
+					stores.exchange(0) / frames, storeBytes.exchange(0) / frames / 1048576.0, clears.exchange(0) / frames);
+			vkPresents.store(0);
+			busy = 0;
+			windowStart = now;
+		}
+	}
+};
+MVKKeplerStats& mvkKeplerStats() { static MVKKeplerStats stats; return stats; }
+}
+
+static void mvkKeplerCountAttachment(MTLRenderPassAttachmentDescriptor* att) {
+	auto& st = mvkKeplerStats();
+	id<MTLTexture> tex = att.texture;
+	if ( !tex ) { return; }
+	uint64_t bytes = tex.allocatedSize / std::max<NSUInteger>(1, tex.mipmapLevelCount) / std::max<NSUInteger>(1, tex.arrayLength);
+	if (att.loadAction == MTLLoadActionLoad) { st.loads++; st.loadBytes += bytes; }
+	if (att.loadAction == MTLLoadActionClear) { st.clears++; }
+	if (att.storeAction == MTLStoreActionStore || att.storeAction == MTLStoreActionStoreAndMultisampleResolve) { st.stores++; st.storeBytes += bytes; }
+}
+
+/** Called for every Metal render encoder MoltenVK creates when MVK_KEPLER_STATS is set. */
+void mvkKeplerStatsRenderPass(MTLRenderPassDescriptor* rpd, bool isTransfer) {
+	auto& st = mvkKeplerStats();
+	if ( !st.enabled ) { return; }
+	(isTransfer ? st.transferPasses : st.renderPasses)++;
+	for (NSUInteger i = 0; i < 8; i++) { mvkKeplerCountAttachment(rpd.colorAttachments[i]); }
+	mvkKeplerCountAttachment(rpd.depthAttachment);
+	mvkKeplerCountAttachment(rpd.stencilAttachment);
+}
+
 VkResult MVKQueue::submit(MVKQueueSubmission* qSubmit) {
 	if (_device->getConfigurationResult() != VK_SUCCESS) { return _device->getConfigurationResult(); }
 
@@ -106,6 +173,7 @@ static inline uint32_t getCommandBufferCount(const VkSubmitInfo* pSubmitInfo) { 
 
 template <typename S>
 VkResult MVKQueue::submit(uint32_t submitCount, const S* pSubmits, VkFence fence, MVKCommandUse cmdUse) {
+	if (mvkKeplerStats().enabled) { mvkKeplerStats().vkSubmits++; }
 
     // Fence-only submission
     if (submitCount == 0 && fence) {
@@ -146,6 +214,8 @@ template VkResult MVKQueue::submit(uint32_t submitCount, const VkSubmitInfo2* pS
 template VkResult MVKQueue::submit(uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence, MVKCommandUse cmdUse);
 
 VkResult MVKQueue::submit(const VkPresentInfoKHR* pPresentInfo) {
+	if (mvkKeplerStats().enabled) { mvkKeplerStats().vkPresents++; }
+	mvkPassTimingFrame();
 	return submit(new MVKQueuePresentSurfaceSubmission(this, pPresentInfo));
 }
 
@@ -179,6 +249,13 @@ id<MTLCommandBuffer> MVKQueue::getMTLCommandBuffer(MVKCommandUse cmdUse, bool re
 	NSString* mtlCmdBuffLabel = getMTLCommandBufferLabel(cmdUse);
 	setMetalObjectLabel(mtlCmdBuff, mtlCmdBuffLabel);
 	[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { handleMTLCommandBufferError(mtlCB); }];
+	if (mvkPassTimingEnabled()) {
+		[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { mvkPassTimingCompleted(mtlCB); }];
+	}
+	if (mvkKeplerStats().enabled) {
+		mvkKeplerStats().mtlCmdBuffs++;
+		[mtlCmdBuff addCompletedHandler: ^(id<MTLCommandBuffer> mtlCB) { mvkKeplerStats().addGPUInterval(mtlCB.GPUStartTime, mtlCB.GPUEndTime); }];
+	}
 
 	if ( !mtlCmdBuff ) { reportError(VK_ERROR_OUT_OF_POOL_MEMORY, "%s could not be acquired.", mtlCmdBuffLabel.UTF8String); }
 	return mtlCmdBuff;

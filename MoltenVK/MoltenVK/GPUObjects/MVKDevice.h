@@ -1079,6 +1079,18 @@ protected:
 	bool readGPUCapturePipe() { char dummy; return _capturePipeFileDesc >= 0 && read(_capturePipeFileDesc, &dummy, 1) > 0; };
 
 	MVKPhysicalDevice* _physicalDevice = nullptr;
+
+public:
+	/**
+	 * Lazy shader texture swizzle (devices without native texture swizzle, e.g. legacy Kepler drivers).
+	 * Pipelines are compiled with swizzle emulation only once an image view that needs it exists,
+	 * because wrapping every texture sample in a runtime swizzle is very expensive on such GPUs.
+	 */
+	bool shouldCompileShaderSwizzle();
+	void noteShaderSwizzleView(VkFormat vkFormat, const VkComponentMapping& swizzle, VkImageAspectFlags aspectMask);
+	std::atomic<uint32_t> _shaderSwizzleViewCount{0};
+	std::atomic<bool> _hasPipelinesWithoutShaderSwizzle{false};
+protected:
 	MVKExtensionList _enabledExtensions;
 	VkPhysicalDeviceFeatures _enabledFeatures;
 	MVKPhysicalDeviceVulkan12NoExtFeatures _enabledVulkan12NoExtFeatures;
