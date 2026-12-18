@@ -2530,7 +2530,9 @@ MTLSamplerDescriptor* MVKSampler::newMTLSamplerDescriptor(const VkSamplerCreateI
 	}
 	mtlSampDesc.lodMinClamp = pCreateInfo->minLod;
 	mtlSampDesc.lodMaxClamp = pCreateInfo->maxLod;
-	mtlSampDesc.maxAnisotropy = (pCreateInfo->anisotropyEnable
+	// Kepler debugging: cap the sampled mip level, or disable anisotropic filtering.
+	if (const char* lodMax = getenv("MVK_KEPLER_LOD_MAX")) { mtlSampDesc.lodMaxClamp = std::min<float>(mtlSampDesc.lodMaxClamp, atof(lodMax)); }
+	mtlSampDesc.maxAnisotropy = getenv("MVK_KEPLER_NO_ANISO") ? 1 : (pCreateInfo->anisotropyEnable
 								 ? mvkClamp(pCreateInfo->maxAnisotropy, 1.0f, getDeviceProperties().limits.maxSamplerAnisotropy)
 								 : 1);
 	mtlSampDesc.normalizedCoordinates = !pCreateInfo->unnormalizedCoordinates;

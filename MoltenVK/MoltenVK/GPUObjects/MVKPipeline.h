@@ -329,6 +329,7 @@ public:
 	bool isVertexStrideEmulated() const { return _isVertexStrideEmulated; }
 	/** Kepler diagnostics: label built from the MSL hashes of the vertex and fragment functions. */
 	std::string _keplerLabel;
+	bool _keplerA2C = false;
 	/** Returns the static stride baked into this pipeline for the Vulkan vertex binding, when stride is emulated. */
 	uint32_t getEmulatedVertexStride(size_t vkBinding) const { return _emulatedVertexStrides[vkBinding]; }
 	const VkViewport* getViewports() const { return _viewports; }

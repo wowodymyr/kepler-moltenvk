@@ -1,3 +1,4 @@
+#include <atomic>
 /*
  * MVKCommandEncoderState.mm
  *
@@ -1343,8 +1344,15 @@ void MVKMetalGraphicsCommandEncoderState::bindState(
 				if (!wasEnabled || !mvkAreEqual(&src, &_depthBias)) {
 					_flags.add(MVKMetalRenderEncoderStateFlag::DepthBiasEnable);
 					_depthBias = src;
-					[encoder setDepthBias:src.depthBiasConstantFactor
-					           slopeScale:src.depthBiasSlopeFactor
+					// Kepler debugging: MVK_KEPLER_DEPTH_BIAS_SCALE / _SLOPE_SCALE multiply the bias; log the first distinct values.
+					static const float keplerBiasScale = getenv("MVK_KEPLER_DEPTH_BIAS_SCALE") ? atof(getenv("MVK_KEPLER_DEPTH_BIAS_SCALE")) : 1.0f;
+					static const float keplerSlopeScale = getenv("MVK_KEPLER_DEPTH_SLOPE_SCALE") ? atof(getenv("MVK_KEPLER_DEPTH_SLOPE_SCALE")) : 1.0f;
+					static std::atomic<int> keplerBiasLogs{0};
+					if (getenv("MVK_KEPLER_SIGNPOSTS") && keplerBiasLogs.fetch_add(1) < 40) {
+						fprintf(stderr, "[mvk-kepler-bias] constant %g slope %g clamp %g\n", src.depthBiasConstantFactor, src.depthBiasSlopeFactor, src.depthBiasClamp);
+					}
+					[encoder setDepthBias:src.depthBiasConstantFactor * keplerBiasScale
+					           slopeScale:src.depthBiasSlopeFactor * keplerSlopeScale
 					                clamp:src.depthBiasClamp];
 				}
 			} else if (wasEnabled) {

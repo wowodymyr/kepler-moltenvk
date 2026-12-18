@@ -1013,6 +1013,27 @@ id<MTLRenderPipelineState> MVKGraphicsPipeline::getOrCompilePipeline(MTLRenderPi
 			NSString* fs = plDesc.fragmentFunction.label ?: @"-";
 			_keplerLabel = std::string("vs:") + vs.UTF8String + " fs:" + fs.UTF8String;
 		}
+		// Kepler debugging: skip pipelines whose label contains any comma-separated entry of MVK_KEPLER_SKIP.
+		if (plState && !_keplerLabel.empty()) {
+			if (const char* skip = getenv("MVK_KEPLER_SKIP")) {
+				std::string list = skip;
+				size_t pos = 0;
+				while (pos <= list.size()) {
+					size_t end = list.find(',', pos);
+					std::string item = list.substr(pos, end == std::string::npos ? std::string::npos : end - pos);
+					if ( !item.empty() && _keplerLabel.find(item) != std::string::npos) {
+						fprintf(stderr, "[mvk-kepler-skip] skipping %s\n", _keplerLabel.c_str());
+						[plState release]; plState = nil; _hasValidMTLPipelineStates = false;
+						break;
+					}
+					if (end == std::string::npos) { break; }
+					pos = end + 1;
+				}
+			}
+		}
+		if (plState && _keplerA2C && !_keplerLabel.empty()) {
+			fprintf(stderr, "[mvk-kepler-a2c] %s\n", _keplerLabel.c_str());
+		}
 		if ( !plState ) { _hasValidMTLPipelineStates = false; }
 	}
 	return plState;
@@ -1186,6 +1207,22 @@ static bool mvkSPIRVHasDualSourceOutput(const std::vector<uint32_t>& spv) {
 		if (len == 0) { break; }
 		// OpDecorate (71) <target> Index (32) 1
 		if (op == 71 && len >= 4 && i + 3 < spv.size() && spv[i + 2] == spv::DecorationIndex && spv[i + 3] == 1) { return true; }
+		i += len;
+	}
+	return false;
+}
+
+/**
+ * Returns whether the SPIR-V marks any variable or block member Invariant. DXVK 1.x marks the
+ * output variable that receives SV_Position instead of the Position builtin it is copied to.
+ */
+static bool mvkSPIRVHasInvariantDecoration(const std::vector<uint32_t>& spv) {
+	for (size_t i = 5; i < spv.size(); ) {
+		uint32_t op = spv[i] & 0xFFFF, len = spv[i] >> 16;
+		if (len == 0) { break; }
+		if (op == 71 && len >= 3 && i + 2 < spv.size() && spv[i + 2] == spv::DecorationInvariant) { return true; }		// OpDecorate
+		if (op == 72 && len >= 4 && i + 3 < spv.size() && spv[i + 3] == spv::DecorationInvariant) { return true; }		// OpMemberDecorate
+		if (op == 54) { break; }	// OpFunction: decorations are all before the first function.
 		i += len;
 	}
 	return false;
@@ -2140,6 +2177,11 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
     shaderConfig.options.mslOptions.ignore_nocontraction = getPhysicalDevice()->shouldIgnoreNoContraction();
     shaderConfig.options.mslOptions.fast_transcendentals = getPhysicalDevice()->shouldUseFastTranscendentals();
+    // Keep the position invariant if the vertex stage asks for any invariant output, so that multi-pass
+    // rendering with an EQUAL depth test sees the same depth in every pass.
+    shaderConfig.options.mslOptions.force_position_invariant =
+        (_vertexModule && mvkSPIRVHasInvariantDecoration(_vertexModule->getSPIRV())) ||
+        (_tessEvalModule && mvkSPIRVHasInvariantDecoration(_tessEvalModule->getSPIRV()));
     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
     shaderConfig.options.mslOptions.swizzle_texture_samples = _device->shouldCompileShaderSwizzle();
@@ -2208,6 +2250,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	if (hasA2C && pCreateInfo->pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_1_BIT &&
 		getPhysicalDevice()->isNVIDIAGPU() && !getenv("MVK_KEPLER_NO_A2C_EMULATION")) {
 		shaderConfig.options.emulateSingleSampleAlphaToCoverage = true;
+		_keplerA2C = true;
 		static bool wasLogged = false;
 		if ( !wasLogged ) {
 			wasLogged = true;
@@ -2993,6 +3036,7 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.emulate_image_atomics,
 				opt.ignore_nocontraction,
 				opt.fast_transcendentals,
+				opt.force_position_invariant,
 				opt.force_active_argument_buffer_resources,
 				opt.pad_argument_buffer_resources,
 				opt.force_native_arrays,
@@ -3097,7 +3141,8 @@ namespace mvk {
 				opt.tessPatchKind,
 				opt.numTessControlPoints,
 				opt.shouldFlipVertexY,
-				opt.shouldFixupClipSpace);
+				opt.shouldFixupClipSpace,
+				opt.emulateSingleSampleAlphaToCoverage);
 	}
 
 	template<class Archive>
@@ -3300,11 +3345,11 @@ void mvkValidateCeralArchiveDefinitions() {
 	missingBytes += mvkValidateCerealArchiveSize<SPIRV_CROSS_NAMESPACE::MSLConstexprSampler>();
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVWorkgroupSizeDimension>(3);
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVEntryPoint>(20);						// Contains string
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(29);			// Contains string
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionOptions>(24);			// Contains string
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLShaderInterfaceVariable>(3);
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLResourceBinding>(2);
 	missingBytes += mvkValidateCerealArchiveSize<mvk::DescriptorBinding>();
-	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(109);	// Contains collection
+	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionConfiguration>(104);	// Contains collection
 	missingBytes += mvkValidateCerealArchiveSize<mvk::SPIRVToMSLConversionResultInfo>(40);		// Contains collection
 	missingBytes += mvkValidateCerealArchiveSize<mvk::MSLSpecializationMacroInfo>(22);			// Contains string
 	missingBytes += mvkValidateCerealArchiveSize<MVKShaderModuleKey>();
