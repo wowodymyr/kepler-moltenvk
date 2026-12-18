@@ -112,6 +112,7 @@ id<MTLTexture> MVKImagePlane::getMTLTexture() {
         } else {
             tex = [_image->getMTLDevice() newTextureWithDescriptor: mtlTexDesc];
         }
+        { extern std::atomic<int64_t> g_mvkMemTex; g_mvkMemTex += (int64_t)tex.allocatedSize; }
         if (tex.storageMode != MTLStorageModeMemoryless) {
             _image->_device->makeResident(tex);
             _image->_device->getLiveResources().add(tex);
@@ -147,6 +148,7 @@ void MVKImagePlane::releaseMTLTexture() {
     MVKDevice* dev = _image->_device;
     MVKLiveResourceSet& live = dev->getLiveResources();
     if (id<MTLTexture> tex = _mtlTexture) {
+        { extern std::atomic<int64_t> g_mvkMemTex; g_mvkMemTex -= (int64_t)tex.allocatedSize; }
         dev->removeResidency(tex);
         live.remove(tex);
         [tex release];
@@ -1869,6 +1871,16 @@ void MVKImageViewPlane::propagateDebugName() { _imageView->setMetalObjectLabel(_
 #pragma mark Metal
 
 id<MTLTexture> MVKImageViewPlane::getMTLTexture() {
+    if (_useZeroTexture) {
+        if ( !_mtlTexture ) {
+            lock_guard<mutex> lock(_imageView->_lock);
+            if ( !_mtlTexture ) {
+                id<MTLTexture> zt = getDevice()->newZeroMTLTexture(_imageView->_mtlTextureType, getPixelFormats()->getFormatType(_mtlPixFmt));
+                if (zt) { initializeMTLTexture(zt); } else { _useZeroTexture = false; }
+            }
+        }
+        if (_useZeroTexture) { return _mtlTexture; }
+    }
     // If we can use a Metal texture view, lazily create it, otherwise use the image texture directly.
     if (_useMTLTextureView) {
         id<MTLTexture> baseMTLTexture = _imageView->_image->getMTLTexture(_planeIndex);
@@ -2034,7 +2046,9 @@ MVKImageViewPlane::MVKImageViewPlane(MVKImageView* imageView,
 
     // Determine whether this image view should use a Metal texture view,
     // and set the _useMTLTextureView variable appropriately.
-    if ( _imageView->_image ) {
+    if (_useZeroTexture) {
+        _useMTLTextureView = false;
+    } else if ( _imageView->_image ) {
         _useMTLTextureView = true;
         // If the view is identical to underlying image, don't bother using a Metal view.
         if (_mtlPixFmt == _imageView->_image->getMTLPixelFormat(planeIndex) &&
@@ -2184,6 +2198,18 @@ VkResult MVKImageViewPlane::initSwizzledMTLPixelFormat(const VkImageViewCreateIn
 	bool useSwizzle = !mvkVkComponentMappingsMatch(_componentSwizzle, {VK_COMPONENT_SWIZZLE_R, VK_COMPONENT_SWIZZLE_G, VK_COMPONENT_SWIZZLE_B, VK_COMPONENT_SWIZZLE_A});
 	_useNativeSwizzle = useSwizzle && getMetalFeatures().nativeTextureSwizzle;
 	_useShaderSwizzle = useSwizzle && !getMetalFeatures().nativeTextureSwizzle;
+	// A view whose components are all forced to zero (as DXVK uses for null resource descriptors when
+	// nullDescriptor is unavailable) reads the same as a texture filled with zeros. Bind such a texture
+	// instead, so that this view does not force swizzle emulation into every shader on GPUs without
+	// native swizzle, which costs a lot of performance on them.
+	auto isZero = [](VkComponentSwizzle c) { return c == VK_COMPONENT_SWIZZLE_ZERO; };
+	if (_useShaderSwizzle && isZero(_componentSwizzle.r) && isZero(_componentSwizzle.g) && isZero(_componentSwizzle.b) && isZero(_componentSwizzle.a) &&
+		!mvkIsAnyFlagEnabled(aspectMask, VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT) &&
+		_imageView->_mtlTextureType != MTLTextureType2DMultisample && _imageView->_mtlTextureType != MTLTextureType2DMultisampleArray &&
+		!getenv("MVK_KEPLER_FORCE_SWIZZLE")) {
+		_useShaderSwizzle = false;
+		_useZeroTexture = true;
+	}
 	if (_useShaderSwizzle) { getDevice()->noteShaderSwizzleView(pCreateInfo->format, _componentSwizzle, aspectMask); }
 	return VK_SUCCESS;
 }

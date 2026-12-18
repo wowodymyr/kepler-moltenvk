@@ -576,6 +576,7 @@ protected:
     bool _useMTLTextureView;
 	bool _useNativeSwizzle;
 	bool _useShaderSwizzle;
+	bool _useZeroTexture = false;
 };
 
 

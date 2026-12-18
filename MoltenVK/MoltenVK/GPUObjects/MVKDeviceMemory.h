@@ -186,5 +186,6 @@ protected:
 	bool _isDedicated = false;
 	bool _isHostMemImported = false;
 	VkExternalMemoryHandleTypeFlags _externalMemoryHandleType = 0u;
+	uint32_t _keplerType = 0; VkDeviceSize _keplerSize = 0; // TEMP memstats
 };
 

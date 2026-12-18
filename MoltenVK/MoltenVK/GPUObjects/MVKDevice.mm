@@ -18,6 +18,7 @@
 
 #include "MVKInstance.h"
 #include "MVKDevice.h"
+#include "MVKMTLBufferAllocation.h"
 #import <objc/message.h>
 #include "MVKQueue.h"
 #include "MVKSurface.h"
@@ -2401,6 +2402,32 @@ bool MVKDevice::shouldCompileShaderSwizzle() {
 	return false;
 }
 
+id<MTLTexture> MVKDevice::newZeroMTLTexture(MTLTextureType texType, MVKFormatType fmtType) {
+	MTLPixelFormat pf = MTLPixelFormatRGBA8Unorm;
+	switch (fmtType) {
+		case kMVKFormatColorUInt8: case kMVKFormatColorUInt16: case kMVKFormatColorUInt32: pf = MTLPixelFormatRGBA8Uint; break;
+		case kMVKFormatColorInt8: case kMVKFormatColorInt16: case kMVKFormatColorInt32: pf = MTLPixelFormatRGBA8Sint; break;
+		default: break;
+	}
+	MTLTextureDescriptor* desc = [[MTLTextureDescriptor new] autorelease];
+	desc.textureType = texType;
+	desc.pixelFormat = pf;
+	desc.width = 1; desc.height = 1; desc.depth = 1;
+	desc.arrayLength = 1;
+	desc.mipmapLevelCount = 1;
+	desc.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+	desc.storageMode = MTLStorageModeManaged;
+	id<MTLTexture> tex = [_physicalDevice->getMTLDevice() newTextureWithDescriptor: desc];	// retained
+	if ( !tex ) { return nil; }
+	uint32_t zero[4] = {};
+	NSUInteger slices = (texType == MTLTextureTypeCube || texType == MTLTextureTypeCubeArray) ? 6 : 1;
+	for (NSUInteger s = 0; s < slices; s++) {
+		[tex replaceRegion: MTLRegionMake3D(0, 0, 0, 1, 1, 1) mipmapLevel: 0 slice: s withBytes: zero bytesPerRow: 4 bytesPerImage: 4];
+	}
+	makeResident(tex);
+	return tex;
+}
+
 void MVKDevice::noteShaderSwizzleView(VkFormat vkFormat, const VkComponentMapping& swizzle, VkImageAspectFlags aspectMask) {
 	// MoltenVK adds a (R,0,0,1) swizzle to every depth/stencil view, because Metal leaves the GBA components of
 	// depth/stencil samples undefined while Vulkan requires 0,0,1. Shaders practically only read .r from such
@@ -2586,6 +2613,13 @@ void MVKPhysicalDevice::initMetalFeatures() {
 		_metalFeatures.dynamicVertexStride = false;
 	}
 	_metalFeatures.nativeTextureAtomics = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Metal3) || supportsMTLGPUFamily(Apple6) || supportsMTLGPUFamily(Mac2));
+	// Legacy NVIDIA Mac1 (Kepler) drivers, e.g. under OpenCore Legacy Patcher, report Metal3 but their
+	// compiler fails with an internal error on texture atomics. Emulate them with buffer atomics instead.
+	if (_metalFeatures.nativeTextureAtomics && isNVIDIAGPU() && isMacGPUFamily1() && !supportsMTLGPUFamily(Mac2) &&
+		!getenv("MVK_KEPLER_NATIVE_TEXTURE_ATOMICS")) {
+		MVKLogInfo("%s: legacy NVIDIA Mac1 compiler fails on texture atomics. Emulating them with buffer atomics.", _properties.deviceName);
+		_metalFeatures.nativeTextureAtomics = false;
+	}
 
 	_metalFeatures.renderLinearTextures = _gpuCapabilities.supportsRenderLinearTextures;
 	_metalFeatures.nativeTextureSwizzle = false;
@@ -2934,6 +2968,14 @@ void MVKPhysicalDevice::initFeatures() {
     _features.inheritedQueries = true;
 	_features.vertexPipelineStoresAndAtomics = true;
 	_features.fragmentStoresAndAtomics = true;
+
+	// Opt-in: advertise logicOp and variableMultisampleRate so DXVK offers D3D feature level 11_1,
+	// which some games demand only to get the D3D11.1 interfaces. Logic ops are ignored without
+	// the private Metal API, and sample counts of attachment-less passes are not varied.
+	if (getenv("MVK_KEPLER_ADVERTISE_FL111")) {
+		_features.logicOp = true;
+		_features.variableMultisampleRate = true;
+	}
 
 	_features.shaderSampledImageArrayDynamicIndexing = _metalFeatures.arrayOfTextures;
 	_features.textureCompressionBC = _gpuCapabilities.supportsBCTextureCompression;
@@ -5684,7 +5726,30 @@ void MVKDevice::reservePrivateData(const VkDeviceCreateInfo* pCreateInfo) {
 	}
 }
 
+bool MVKPhysicalDevice::shouldUseFastTranscendentals() const {
+	// Opt-in only: measured no gain on Kepler with DXVK (Unigine Valley), and it changes NaN behavior.
+	static bool fast = getenv("MVK_KEPLER_FAST_TRANSCENDENTALS") != nullptr;
+	return fast;
+}
+
+bool MVKPhysicalDevice::shouldIgnoreNoContraction() const {
+	static const char* keep = getenv("MVK_KEPLER_KEEP_NOCONTRACTION");
+	if (keep) { return false; }
+	return isNVIDIAGPU() && isMacGPUFamily1() && !supportsMTLGPUFamily(Mac2);
+}
+
+MVKMTLBufferAllocator* MVKDevice::getSharedTempMTLBufferAllocator(bool isPrivate) {
+	std::lock_guard<std::mutex> lock(_sharedTempMTLBufferAllocatorLock);
+	auto& alloc = _sharedTempMTLBufferAllocators[isPrivate ? 1 : 0];
+	if ( !alloc ) {
+		alloc = new MVKMTLBufferAllocator(this, _physicalDevice->getMetalFeatures()->maxMTLBufferSize, true, false,
+										  isPrivate ? MTLStorageModePrivate : MTLStorageModeShared);
+	}
+	return alloc;
+}
+
 MVKDevice::~MVKDevice() {
+	for (auto& alloc : _sharedTempMTLBufferAllocators) { delete alloc; alloc = nullptr; }
 	if (_isPerformanceTracking) {
 		auto perfLogStyle = getMVKConfig().activityPerformanceLoggingStyle;
 		if (perfLogStyle == MVK_CONFIG_ACTIVITY_PERFORMANCE_LOGGING_STYLE_DEVICE_LIFETIME) {

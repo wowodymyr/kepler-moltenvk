@@ -47,6 +47,12 @@ namespace mvk {
 		bool shouldFixupClipSpace = false;
 
 		/**
+		 * Discard fragments whose first color output has alpha below 0.5. Emulates D3D11 alpha-to-coverage
+		 * with a single sample, which some Metal drivers (NVIDIA Kepler) ignore, drawing the whole primitive.
+		 */
+		bool emulateSingleSampleAlphaToCoverage = false;
+
+		/**
 		 * Returns whether the specified options match this one.
 		 * It does if all corresponding elements are equal.
 		 */

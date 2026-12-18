@@ -1,3 +1,5 @@
+#include <dlfcn.h>
+#include <map>
 /*
  * MVKQueue.mm
  *
@@ -88,6 +90,9 @@ namespace {
 struct MVKKeplerStats {
 	bool enabled = getenv("MVK_KEPLER_STATS") != nullptr;
 	std::atomic<uint64_t> vkSubmits{0}, vkPresents{0}, mtlCmdBuffs{0}, renderPasses{0}, loads{0}, stores{0}, clears{0}, loadBytes{0}, storeBytes{0}, transferPasses{0};
+	std::atomic<uint64_t> restarts{0}, restartLoads{0}, restartLoadBytes{0};
+	std::mutex callerLock;
+	std::map<uintptr_t, uint64_t> restartCallers;	// return address of the code that restarted a Metal render pass
 	std::mutex lock;
 	double busy = 0, lastEnd = 0, windowStart = 0;
 
@@ -113,6 +118,20 @@ struct MVKKeplerStats {
 			fprintf(stderr, "[mvk-kepler-stats]   per frame: render passes %.1f (+%.1f transfer), attachment loads %.1f (%.1f MB), stores %.1f (%.1f MB), clears %.1f\n",
 					renderPasses.exchange(0) / frames, transferPasses.exchange(0) / frames, loads.exchange(0) / frames, loadBytes.exchange(0) / frames / 1048576.0,
 					stores.exchange(0) / frames, storeBytes.exchange(0) / frames / 1048576.0, clears.exchange(0) / frames);
+			fprintf(stderr, "[mvk-kepler-stats]   restarted render passes %.1f/frame, their loads %.1f (%.1f MB)\n",
+					restarts.exchange(0) / frames, restartLoads.exchange(0) / frames, restartLoadBytes.exchange(0) / frames / 1048576.0);
+			{
+				std::lock_guard<std::mutex> clk(callerLock);
+				for (auto& rc : restartCallers) {
+					Dl_info di = {}; const char* sym = "?"; uintptr_t off = 0, imgOff = 0;
+					if (dladdr((void*)rc.first, &di)) {
+						imgOff = rc.first - (uintptr_t)di.dli_fbase;
+						if (di.dli_sname) { sym = di.dli_sname; off = rc.first - (uintptr_t)di.dli_saddr; }
+					}
+					fprintf(stderr, "[mvk-kepler-stats]     restart from image+0x%lx (%s+0x%lx): %.1f/frame\n", (unsigned long)imgOff, sym, (unsigned long)off, rc.second / frames);
+				}
+				restartCallers.clear();
+			}
 			vkPresents.store(0);
 			busy = 0;
 			windowStart = now;
@@ -130,6 +149,25 @@ static void mvkKeplerCountAttachment(MTLRenderPassAttachmentDescriptor* att) {
 	if (att.loadAction == MTLLoadActionLoad) { st.loads++; st.loadBytes += bytes; }
 	if (att.loadAction == MTLLoadActionClear) { st.clears++; }
 	if (att.storeAction == MTLStoreActionStore || att.storeAction == MTLStoreActionStoreAndMultisampleResolve) { st.stores++; st.storeBytes += bytes; }
+}
+
+/** Records a Metal render pass that MoltenVK restarted inside a Vulkan render pass, and who restarted it. */
+void mvkKeplerStatsRestart(MTLRenderPassDescriptor* rpd, uintptr_t caller) {
+	auto& st = mvkKeplerStats();
+	if ( !st.enabled ) { return; }
+	st.restarts++;
+	auto countLoad = [&](MTLRenderPassAttachmentDescriptor* att) {
+		id<MTLTexture> tex = att.texture;
+		if (tex && att.loadAction == MTLLoadActionLoad) {
+			st.restartLoads++;
+			st.restartLoadBytes += tex.allocatedSize / std::max<NSUInteger>(1, tex.mipmapLevelCount) / std::max<NSUInteger>(1, tex.arrayLength);
+		}
+	};
+	for (NSUInteger i = 0; i < 8; i++) { countLoad(rpd.colorAttachments[i]); }
+	countLoad(rpd.depthAttachment);
+	countLoad(rpd.stencilAttachment);
+	std::lock_guard<std::mutex> clk(st.callerLock);
+	st.restartCallers[caller]++;
 }
 
 /** Called for every Metal render encoder MoltenVK creates when MVK_KEPLER_STATS is set. */
@@ -213,9 +251,30 @@ VkResult MVKQueue::submit(uint32_t submitCount, const S* pSubmits, VkFence fence
 template VkResult MVKQueue::submit(uint32_t submitCount, const VkSubmitInfo2* pSubmits, VkFence fence, MVKCommandUse cmdUse);
 template VkResult MVKQueue::submit(uint32_t submitCount, const VkSubmitInfo* pSubmits, VkFence fence, MVKCommandUse cmdUse);
 
+extern std::atomic<int64_t> g_mvkMemDev[8], g_mvkMemBuf[8], g_mvkMemTex;
+static void mvkKeplerMemStats(id<MTLDevice> dev) {
+	static bool on = getenv("MVK_KEPLER_MEMSTATS") != nullptr;
+	if (!on) { return; }
+	static uint64_t last = 0, frames = 0; uint64_t now = mvkGetElapsedNanoseconds();
+	frames++;
+	if (now - last < 5000000000ull) { return; }
+	fprintf(stderr, "[mvk-memstats] fps %.1f\n", frames * 1e9 / (double)(now - last));
+	frames = 0;
+	last = now;
+	auto mb = [](int64_t v) { return (double)v / 1048576.0; };
+	fprintf(stderr, "[mvk-memstats] VkDeviceMemory MB: t0 %.0f t1 %.0f t2 %.0f | MTLBuffer MB: t0 %.0f t1 %.0f t2 %.0f | textures MB %.0f | device.currentAllocatedSize MB %.0f\n",
+			mb(g_mvkMemDev[0]), mb(g_mvkMemDev[1]), mb(g_mvkMemDev[2]), mb(g_mvkMemBuf[0]), mb(g_mvkMemBuf[1]), mb(g_mvkMemBuf[2]),
+			mb(g_mvkMemTex), mb((int64_t)dev.currentAllocatedSize));
+	extern std::atomic<int64_t> g_mvkMemPool[40], g_mvkMemPoolCnt[40], g_mvkInFlight, g_mvkPools;
+	fprintf(stderr, "[mvk-memstats] in-flight temp MB %.0f, size-class pools alive %lld, temp pools:", mb(g_mvkInFlight), (long long)g_mvkPools.load());
+	for (int e = 0; e < 40; e++) { if (g_mvkMemPool[e]) fprintf(stderr, " 2^%d:%lldx=%.0fMB", e, (long long)g_mvkMemPoolCnt[e].load(), mb(g_mvkMemPool[e])); }
+	fprintf(stderr, "\n");
+}
+
 VkResult MVKQueue::submit(const VkPresentInfoKHR* pPresentInfo) {
 	if (mvkKeplerStats().enabled) { mvkKeplerStats().vkPresents++; }
 	mvkPassTimingFrame();
+	mvkKeplerMemStats(getMTLDevice());
 	return submit(new MVKQueuePresentSurfaceSubmission(this, pPresentInfo));
 }
 

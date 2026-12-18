@@ -54,7 +54,23 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConversionOptions::matches(const SPIRVToMSLConv
 	if (numTessControlPoints != other.numTessControlPoints) { return false; }
 	if (shouldFlipVertexY != other.shouldFlipVertexY) { return false; }
 	if (shouldFixupClipSpace != other.shouldFixupClipSpace) { return false; }
+	if (emulateSingleSampleAlphaToCoverage != other.emulateSingleSampleAlphaToCoverage) { return false; }
 	return true;
+}
+
+#include <regex>
+
+// Inserts an alpha test on the [[color(0)]] output before each return from the fragment entry point.
+static void mvkEmulateSingleSampleAlphaToCoverage(string& msl) {
+	std::smatch m;
+	static const std::regex mbrRx("\\b(?:float|half)4 (\\w+) \\[\\[color\\(0\\)\\]\\];");
+	if ( !std::regex_search(msl, m, mbrRx) ) { return; }
+	string test = "if (out." + m[1].str() + ".w < 0.5) { discard_fragment(); }\n    return out;";
+	size_t fnPos = msl.find("fragment main0_out ");
+	if (fnPos == string::npos) { return; }
+	for (size_t pos = msl.find("return out;", fnPos); pos != string::npos; pos = msl.find("return out;", pos + test.size())) {
+		msl.replace(pos, 11, test);
+	}
 }
 
 MVK_PUBLIC_SYMBOL string SPIRVToMSLConversionOptions::printMSLVersion(uint32_t mslVersion, bool includePatch) {
@@ -338,6 +354,9 @@ MVK_PUBLIC_SYMBOL bool SPIRVToMSLConverter::convert(SPIRVToMSLConversionConfigur
 			}
 		}
 		conversionResult.msl = pMSLCompiler->compile();
+		if (shaderConfig.options.emulateSingleSampleAlphaToCoverage && shaderConfig.options.entryPointStage == spv::ExecutionModelFragment) {
+			mvkEmulateSingleSampleAlphaToCoverage(conversionResult.msl);
+		}
 
         if (shouldLogMSL) { logSource(conversionResult.resultLog, conversionResult.msl, "MSL", "Converted"); }
 

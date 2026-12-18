@@ -1179,6 +1179,32 @@ void MVKGraphicsPipeline::initMTLRenderPipelineState(const VkGraphicsPipelineCre
 
 // Returns a retained MTLRenderPipelineDescriptor constructed from this instance, or nil if an error occurs.
 // It is the responsibility of the caller to release the returned descriptor.
+/** Returns whether the SPIR-V declares a dual-source blending output (a variable decorated with Index 1). */
+static bool mvkSPIRVHasDualSourceOutput(const std::vector<uint32_t>& spv) {
+	for (size_t i = 5; i < spv.size(); ) {
+		uint32_t op = spv[i] & 0xFFFF, len = spv[i] >> 16;
+		if (len == 0) { break; }
+		// OpDecorate (71) <target> Index (32) 1
+		if (op == 71 && len >= 4 && i + 3 < spv.size() && spv[i + 2] == spv::DecorationIndex && spv[i + 3] == 1) { return true; }
+		i += len;
+	}
+	return false;
+}
+
+/**
+ * D3D drivers tolerate blend states that use SRC1 factors with shaders that do not write a second color output
+ * (the values are undefined), but Metal refuses to compile such pipelines. Substitute the SRC1 value with zero.
+ */
+static VkBlendFactor mvkBlendFactorWithoutSrc1(VkBlendFactor f) {
+	switch (f) {
+		case VK_BLEND_FACTOR_SRC1_COLOR:
+		case VK_BLEND_FACTOR_SRC1_ALPHA:				return VK_BLEND_FACTOR_ZERO;
+		case VK_BLEND_FACTOR_ONE_MINUS_SRC1_COLOR:
+		case VK_BLEND_FACTOR_ONE_MINUS_SRC1_ALPHA:	return VK_BLEND_FACTOR_ONE;
+		default:									return f;
+	}
+}
+
 MTLRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLRenderPipelineDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo,
 																				 const SPIRVTessReflectionData& reflectData,
 																				 const VkPipelineShaderStageCreateInfo* pVertexSS,
@@ -1361,6 +1387,22 @@ static MTLVertexFormat mvkAdjustFormatVectorToSize(MTLVertexFormat format, uint3
 
 // Returns a retained MTLComputePipelineDescriptor for the tess. control stage of a tessellated draw constructed from this instance, or nil if an error occurs.
 // It is the responsibility of the caller to release the returned descriptor.
+/**
+ * Returns an upper bound of the size in bytes of a struct holding the given interface variables (or only the
+ * per-patch or only the per-vertex ones), assuming each one is padded to a full 16-byte vector (32 bytes for
+ * 64-bit vectors wider than two components), never exceeding the given limit.
+ */
+template <typename V>
+static uint32_t mvkTessInterfaceStrideBound(const V& vars, int perPatch, uint32_t limit) {
+	uint32_t size = 0;
+	for (auto& v : vars) {
+		if (perPatch >= 0 && v.perPatch != (perPatch != 0)) { continue; }
+		size += (getShaderOutputSize(v) > 16) ? 32 : 16;
+	}
+	size += 64;		// Slack for any builtins and alignment of the enclosing struct.
+	return std::min(size, limit);
+}
+
 MTLComputePipelineDescriptor* MVKGraphicsPipeline::newMTLTessControlStageDescriptor(const VkGraphicsPipelineCreateInfo* pCreateInfo,
 																					const SPIRVTessReflectionData& reflectData,
 																					SPIRVToMSLConversionConfiguration& shaderConfig,
@@ -1381,6 +1423,7 @@ MTLComputePipelineDescriptor* MVKGraphicsPipeline::newMTLTessControlStageDescrip
 		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to get tessellation evaluation inputs: %s", errorLog.c_str()));
 		return nil;
 	}
+	_tessVtxOutStride = mvkTessInterfaceStrideBound(vtxOutputs, -1, 4 * getDeviceProperties().limits.maxVertexOutputComponents);
 
 	// Filter out anything but builtins. We couldn't do this before because we needed to make sure
 	// locations were assigned correctly.
@@ -1421,6 +1464,8 @@ MTLRenderPipelineDescriptor* MVKGraphicsPipeline::newMTLTessRasterStageDescripto
 		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to get tessellation control outputs: %s", errorLog.c_str()));
 		return nil;
 	}
+	_tessCtlOutStride = mvkTessInterfaceStrideBound(tcOutputs, 0, 4 * getDeviceProperties().limits.maxTessellationControlPerVertexOutputComponents);
+	_tessCtlPatchOutStride = mvkTessInterfaceStrideBound(tcOutputs, 1, 4 * getDeviceProperties().limits.maxTessellationControlPerPatchOutputComponents);
 	if (!getShaderOutputs(_tessEvalModule->getSPIRV(), spv::ExecutionModelTessellationEvaluation, pTessEvalSS->pName, teOutputs, errorLog) ) {
 		setConfigurationResult(reportError(VK_ERROR_INITIALIZATION_FAILED, "Failed to get tessellation evaluation outputs: %s", errorLog.c_str()));
 		return nil;
@@ -1997,13 +2042,26 @@ void MVKGraphicsPipeline::addFragmentOutputToPipeline(MTLRenderPipelineDescripto
             // bits, but some applications will not bother to check. We can just
             // skip and log a warning in this case to avoid crashing.
             if (mtlPixFmt && supportsBlend) {
+				VkBlendFactor srcRGB = pCA->srcColorBlendFactor, dstRGB = pCA->dstColorBlendFactor;
+				VkBlendFactor srcA = pCA->srcAlphaBlendFactor, dstA = pCA->dstAlphaBlendFactor;
+				if (_fragmentModule && !mvkSPIRVHasDualSourceOutput(_fragmentModule->getSPIRV()) &&
+					(srcRGB != mvkBlendFactorWithoutSrc1(srcRGB) || dstRGB != mvkBlendFactorWithoutSrc1(dstRGB) ||
+					 srcA != mvkBlendFactorWithoutSrc1(srcA) || dstA != mvkBlendFactorWithoutSrc1(dstA))) {
+					static bool wasLogged = false;
+					if ( !wasLogged ) {
+						wasLogged = true;
+						reportWarning(VK_ERROR_FEATURE_NOT_PRESENT, "Blend state uses dual-source (SRC1) factors, but the fragment shader has no second color output. Treating SRC1 as zero.");
+					}
+					srcRGB = mvkBlendFactorWithoutSrc1(srcRGB); dstRGB = mvkBlendFactorWithoutSrc1(dstRGB);
+					srcA = mvkBlendFactorWithoutSrc1(srcA); dstA = mvkBlendFactorWithoutSrc1(dstA);
+				}
                 colorDesc.blendingEnabled = pCA->blendEnable;
                 colorDesc.rgbBlendOperation = mvkMTLBlendOperationFromVkBlendOp(pCA->colorBlendOp);
-                colorDesc.sourceRGBBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(pCA->srcColorBlendFactor);
-                colorDesc.destinationRGBBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(pCA->dstColorBlendFactor);
+                colorDesc.sourceRGBBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(srcRGB);
+                colorDesc.destinationRGBBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(dstRGB);
                 colorDesc.alphaBlendOperation = mvkMTLBlendOperationFromVkBlendOp(pCA->alphaBlendOp);
-                colorDesc.sourceAlphaBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(pCA->srcAlphaBlendFactor);
-                colorDesc.destinationAlphaBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(pCA->dstAlphaBlendFactor);
+                colorDesc.sourceAlphaBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(srcA);
+                colorDesc.destinationAlphaBlendFactor = mvkMTLBlendFactorFromVkBlendFactor(dstA);
 #if MVK_USE_METAL_PRIVATE_API
 				if (getMVKConfig().useMetalPrivateAPI) {
 					plDesc.logicOperationEnabledMVK = pCreateInfo->pColorBlendState->logicOpEnable;
@@ -2073,10 +2131,13 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	auto& mtlFeats = getMetalFeatures();
 	auto& mvkCfg = getMVKConfig();
     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
+    shaderConfig.options.mslOptions.ignore_nocontraction = getPhysicalDevice()->shouldIgnoreNoContraction();
+    shaderConfig.options.mslOptions.fast_transcendentals = getPhysicalDevice()->shouldUseFastTranscendentals();
     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
     shaderConfig.options.mslOptions.swizzle_texture_samples = _device->shouldCompileShaderSwizzle();
 	shaderConfig.options.mslOptions.texture_buffer_native = true;
+	shaderConfig.options.mslOptions.emulate_image_atomics = !getMetalFeatures().nativeTextureAtomics;
 
 	bool useMetalArgBuff = isUsingMetalArgumentBuffers();
 	shaderConfig.options.mslOptions.argument_buffers = useMetalArgBuff;
@@ -2136,6 +2197,16 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	// Must ignore allowed bad pMultisampleState pointer if rasterization disabled
 	bool hasA2C = _isRasterizing && pCreateInfo->pMultisampleState && pCreateInfo->pMultisampleState->alphaToCoverageEnable;
 	shaderConfig.options.mslOptions.enable_frag_output_mask = hasA2C ? 1 : 0;
+	shaderConfig.options.emulateSingleSampleAlphaToCoverage = false;
+	if (hasA2C && pCreateInfo->pMultisampleState->rasterizationSamples == VK_SAMPLE_COUNT_1_BIT &&
+		getPhysicalDevice()->isNVIDIAGPU() && !getenv("MVK_KEPLER_NO_A2C_EMULATION")) {
+		shaderConfig.options.emulateSingleSampleAlphaToCoverage = true;
+		static bool wasLogged = false;
+		if ( !wasLogged ) {
+			wasLogged = true;
+			MVKLogInfo("Emulating single-sample alpha-to-coverage with an alpha test in the fragment shader.");
+		}
+	}
 	if (_isRasterizingColor && pCreateInfo->pColorBlendState) {
 		for (uint32_t caIdx = 0; caIdx < pCreateInfo->pColorBlendState->attachmentCount; caIdx++) {
 			if (mvkIsColorAttachmentUsed(pRendInfo, caIdx)) {
@@ -2518,10 +2589,13 @@ MVKMTLFunction MVKComputePipeline::getMTLFunction(const VkComputePipelineCreateI
 	shaderConfig.options.entryPointName = pCreateInfo->stage.pName;
 	shaderConfig.options.entryPointStage = spv::ExecutionModelGLCompute;
     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
+    shaderConfig.options.mslOptions.ignore_nocontraction = getPhysicalDevice()->shouldIgnoreNoContraction();
+    shaderConfig.options.mslOptions.fast_transcendentals = getPhysicalDevice()->shouldUseFastTranscendentals();
     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
     shaderConfig.options.mslOptions.swizzle_texture_samples = _device->shouldCompileShaderSwizzle();
 	shaderConfig.options.mslOptions.texture_buffer_native = true;
+	shaderConfig.options.mslOptions.emulate_image_atomics = !getMetalFeatures().nativeTextureAtomics;
 	shaderConfig.options.mslOptions.dispatch_base = _allowsDispatchBase;
 	shaderConfig.options.mslOptions.texture_1D_as_2D = mvkCfg.texture1DAs2D;
     shaderConfig.options.mslOptions.fixed_subgroup_size = mvkIsAnyFlagEnabled(pSS->flags, VK_PIPELINE_SHADER_STAGE_CREATE_ALLOW_VARYING_SUBGROUP_SIZE_BIT) ? 0 : mtlFeats.maxSubgroupSize;
@@ -2909,6 +2983,9 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.emulate_cube_array,
 				opt.enable_decoration_binding,
 				opt.texture_buffer_native,
+				opt.emulate_image_atomics,
+				opt.ignore_nocontraction,
+				opt.fast_transcendentals,
 				opt.force_active_argument_buffer_resources,
 				opt.pad_argument_buffer_resources,
 				opt.force_native_arrays,

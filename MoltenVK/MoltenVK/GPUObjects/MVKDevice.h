@@ -208,6 +208,16 @@ public:
 	/** Returns whether the GPU is an NVIDIA GPU. */
 	bool isNVIDIAGPU() const;
 
+	/**
+	 * Returns whether shader conversion should ignore SPIR-V NoContraction decorations. On NVIDIA Kepler
+	 * (Mac1-only) GPUs the legacy Metal compiler turns the precise-math helper functions emitted for them
+	 * into real function calls, making vertex shaders translated from D3D (DXVK) up to 10x slower.
+	 */
+	bool shouldIgnoreNoContraction() const;
+
+	/** Returns whether shaders should use fast:: rather than precise:: transcendental functions (NVIDIA Kepler). */
+	bool shouldUseFastTranscendentals() const;
+
 	/** Returns whether the GPU is an Intel GPU. */
 	bool isIntelGPU() const;
 
@@ -651,6 +661,8 @@ public:
 };
 
 /** Represents a Vulkan logical GPU device, associated with a physical device. */
+class MVKMTLBufferAllocator;
+
 class MVKDevice : public MVKDispatchableVulkanAPIObject {
 
 public:
@@ -671,6 +683,13 @@ public:
 
 	/** Returns the list of live resources. */
 	MVKLiveResourceSet& getLiveResources() { return _liveResources; }
+
+	/**
+	 * Returns a device-wide allocator of temporary MTLBuffers (such as tessellation intermediate buffers),
+	 * shared by all command pools, so that the buffer memory is sized to the peak use of the whole device
+	 * rather than to the peak use of each command pool separately.
+	 */
+	MVKMTLBufferAllocator* getSharedTempMTLBufferAllocator(bool isPrivate);
 
     /** Returns the common resource factory for creating command resources. */
     MVKCommandResourceFactory* getCommandResourceFactory() { return _commandResourceFactory; }
@@ -1088,6 +1107,9 @@ public:
 	 */
 	bool shouldCompileShaderSwizzle();
 	void noteShaderSwizzleView(VkFormat vkFormat, const VkComponentMapping& swizzle, VkImageAspectFlags aspectMask);
+
+	/** Returns a new retained 1x1 texture of the given type, filled with zeros, with a sample type matching the format type. */
+	id<MTLTexture> newZeroMTLTexture(MTLTextureType texType, MVKFormatType fmtType);
 	std::atomic<uint32_t> _shaderSwizzleViewCount{0};
 	std::atomic<bool> _hasPipelinesWithoutShaderSwizzle{false};
 protected:
@@ -1131,6 +1153,8 @@ protected:
 	bool _isPerformanceTracking = false;
 	bool _isCurrentlyAutoGPUCapturing = false;
 
+	MVKMTLBufferAllocator* _sharedTempMTLBufferAllocators[2] = {};
+	std::mutex _sharedTempMTLBufferAllocatorLock;
 };
 
 

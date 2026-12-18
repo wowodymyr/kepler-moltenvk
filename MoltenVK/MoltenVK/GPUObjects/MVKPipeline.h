@@ -280,6 +280,15 @@ public:
 	bool needsVertexOutputBuffer() const { return _stageResources[kMVKShaderStageVertex].implicitBuffers.needed.has(MVKImplicitBuffer::Output); }
 
 	/** Returns true if the tessellation control shader needs a buffer to store its per-vertex output. */
+	/**
+	 * Upper bounds, in bytes, of the per-vertex output of the vertex stage, and of the per-control-point and
+	 * per-patch outputs of the tessellation control stage, as written to the intermediate tessellation buffers.
+	 * Falls back to the device limits if the shader interfaces are not known.
+	 */
+	uint32_t getTessVertexOutputStride(const VkPhysicalDeviceLimits& limits) const { return _tessVtxOutStride ? _tessVtxOutStride : 4 * limits.maxVertexOutputComponents; }
+	uint32_t getTessCtlOutputStride(const VkPhysicalDeviceLimits& limits) const { return _tessCtlOutStride ? _tessCtlOutStride : 4 * limits.maxTessellationControlPerVertexOutputComponents; }
+	uint32_t getTessCtlPatchOutputStride(const VkPhysicalDeviceLimits& limits) const { return _tessCtlPatchOutStride ? _tessCtlPatchOutStride : 4 * limits.maxTessellationControlPerPatchOutputComponents; }
+
 	bool needsTessCtlOutputBuffer() const { return _stageResources[kMVKShaderStageTessCtl].implicitBuffers.needed.has(MVKImplicitBuffer::Output); }
 
 	/** Returns true if the tessellation control shader needs a buffer to store its per-patch output. */
@@ -410,6 +419,9 @@ protected:
 	MVKShaderModule* _tessCtlModule = nullptr;
 	MVKShaderModule* _tessEvalModule = nullptr;
 	MVKShaderModule* _fragmentModule = nullptr;
+	uint32_t _tessVtxOutStride = 0;
+	uint32_t _tessCtlOutStride = 0;
+	uint32_t _tessCtlPatchOutStride = 0;
 	bool _ownsVertexModule = false;
 	bool _ownsTessCtlModule = false;
 	bool _ownsTessEvalModule = false;

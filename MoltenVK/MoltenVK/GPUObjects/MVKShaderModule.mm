@@ -734,6 +734,7 @@ id<MTLFunction> MVKFunctionSpecializer::newMTLFunction(id<MTLLibrary> mtlLibrary
 													   MTLFunctionConstantValues* constantValues) {
 	unique_lock<mutex> lock(_completionLock);
 
+	_labelForKepler = mtlLibrary.label;
 	compile(lock, ^{
 		[mtlLibrary newFunctionWithName: funcName
 						 constantValues: constantValues
@@ -750,6 +751,8 @@ bool MVKFunctionSpecializer::compileComplete(id<MTLFunction> mtlFunction, NSErro
 	lock_guard<mutex> lock(_completionLock);
 
 	_mtlFunction = [mtlFunction retain];		// retained
+	// Kepler diagnostics: keep the library label (MSL hash) on specialized functions too.
+	if (_mtlFunction && !_mtlFunction.label && _labelForKepler) { _mtlFunction.label = _labelForKepler; }
 	return endCompile(compileError);
 }
 

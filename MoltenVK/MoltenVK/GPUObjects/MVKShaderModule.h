@@ -359,4 +359,5 @@ protected:
 	bool compileComplete(id<MTLFunction> mtlFunction, NSError *error);
 
 	id<MTLFunction> _mtlFunction = nil;
+	NSString* _labelForKepler = nil;
 };

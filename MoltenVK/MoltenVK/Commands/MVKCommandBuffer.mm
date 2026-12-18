@@ -18,6 +18,7 @@
 
 #include "MVKCommandBuffer.h"
 void mvkKeplerStatsRenderPass(MTLRenderPassDescriptor* rpd, bool isTransfer);
+void mvkKeplerStatsRestart(MTLRenderPassDescriptor* rpd, uintptr_t caller);
 #include "MVKFramebuffer.h"
 #include "MVKCommandPool.h"
 #include "MVKQueue.h"
@@ -1003,6 +1004,7 @@ void MVKCommandEncoder::encodeBarrierUpdates() {
 
 // Creates _mtlRenderEncoder and marks cached render state as dirty so it will be set into the _mtlRenderEncoder.
 void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
+	_keplerRestartCaller = (uintptr_t)__builtin_return_address(0);	// Kepler stats: who (re)started this pass
 
     endCurrentMetalEncoding();
 
@@ -1073,6 +1075,7 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
 	}
 
     mvkKeplerStatsRenderPass(mtlRPDesc, false);
+    if (cmdUse == kMVKCommandUseRestartSubpass) { mvkKeplerStatsRestart(mtlRPDesc, _keplerRestartCaller); }
     _mtlRenderEncoder = [_mtlCmdBuffer renderCommandEncoderWithDescriptor: mtlRPDesc];
 	retainIfImmediatelyEncoding(_mtlRenderEncoder);
 	_cmdBuffer->setMetalObjectLabel(_mtlRenderEncoder, getMTLRenderCommandEncoderName(cmdUse));

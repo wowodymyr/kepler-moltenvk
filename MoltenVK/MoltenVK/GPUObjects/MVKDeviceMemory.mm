@@ -17,6 +17,8 @@
  */
 
 #include "MVKDeviceMemory.h"
+#include <atomic>
+std::atomic<int64_t> g_mvkMemDev[8], g_mvkMemBuf[8], g_mvkMemTex; // TEMP memstats
 #include "MVKBuffer.h"
 #include "MVKImage.h"
 #include "MVKQueue.h"
@@ -265,6 +267,7 @@ bool MVKDeviceMemory::ensureMTLBuffer() {
 		buf = [getMTLDevice() newBufferWithLength: memLen options: getMTLResourceOptions()];     // retained
 	}
 	if (!buf) { return false; }
+	g_mvkMemBuf[_keplerType] += (int64_t)buf.length;
 	_device->makeResident(buf);
 	_device->getLiveResources().add(buf);
 	_pMemory = isMemoryHostAccessible() ? buf.contents : nullptr;
@@ -302,9 +305,12 @@ MVKResource* MVKDeviceMemory::getDedicatedResource() {
 	return _buffers.empty() ? (MVKResource*)_imageMemoryBindings[0] : (MVKResource*)_buffers[0];
 }
 
+// TEMP memstats
+
 MVKDeviceMemory::MVKDeviceMemory(MVKDevice* device,
 								 const VkMemoryAllocateInfo* pAllocateInfo,
 								 const VkAllocationCallbacks* pAllocator) : MVKVulkanAPIDeviceObject(device) {
+	_keplerType = pAllocateInfo->memoryTypeIndex & 7; g_mvkMemDev[_keplerType] += (int64_t)pAllocateInfo->allocationSize; _keplerSize = pAllocateInfo->allocationSize;
 	// Set Metal memory parameters
 	_vkMemAllocFlags = 0;
 	_vkMemPropFlags = getDeviceMemoryProperties().memoryTypes[pAllocateInfo->memoryTypeIndex].propertyFlags;
@@ -500,6 +506,7 @@ void MVKDeviceMemory::initExternalMemory(MVKImage* dedicatedImage, bool wantsHea
 }
 
 MVKDeviceMemory::~MVKDeviceMemory() {
+	g_mvkMemDev[_keplerType] -= (int64_t)_keplerSize;
 	// Unbind any resources that are using me.
 	// Manually null the binding parameter to prevent them from trying to remove themselves from the array.
 	// This will leave texture buffer pointers dangling, but according to Vulkan, those are not supposed to be used again anyways.
@@ -512,6 +519,7 @@ MVKDeviceMemory::~MVKDeviceMemory() {
 		[_mtlTexture release];
 		_mtlTexture = nil;
 	} else if (id<MTLBuffer> buf = _mtlBuffer) {
+		g_mvkMemBuf[_keplerType] -= (int64_t)buf.length;
 		_mtlBuffer = nil;
 		_device->removeResidency(buf);
 		_device->getLiveResources().remove(buf);

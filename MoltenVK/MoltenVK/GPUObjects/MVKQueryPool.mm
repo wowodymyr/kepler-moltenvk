@@ -131,11 +131,14 @@ VkResult MVKQueryPool::getResult(uint32_t query, NSData* srcData, uint32_t srcDa
 
 	// Output the results of this query
 	if (shouldOutput) {
-		uint64_t rsltVal = ((uint64_t*)srcData.bytes)[query - srcDataQueryOffset];
-		if (shouldOutput64Bit) {
-			*(uint64_t*)pDstData = rsltVal;
-		} else {
-			*(uint32_t*)pDstData = (uint32_t)rsltVal;
+		// A query may produce several values (e.g. one per pipeline statistic).
+		for (uint32_t elem = 0; elem < _queryElementCount; elem++) {
+			uint64_t rsltVal = ((uint64_t*)srcData.bytes)[(query - srcDataQueryOffset) * _queryElementCount + elem];
+			if (shouldOutput64Bit) {
+				((uint64_t*)pDstData)[elem] = rsltVal;
+			} else {
+				((uint32_t*)pDstData)[elem] = (uint32_t)rsltVal;
+			}
 		}
 	}
 
@@ -427,9 +430,38 @@ MVKTimestampQueryPool::MVKTimestampQueryPool(MVKDevice* device, const VkQueryPoo
 
 MVKPipelineStatisticsQueryPool::MVKPipelineStatisticsQueryPool(MVKDevice* device,
 															   const VkQueryPoolCreateInfo* pCreateInfo) : MVKGPUCounterQueryPool(device, pCreateInfo) {
-	if ( !getEnabledFeatures().pipelineStatisticsQuery ) {
-		setConfigurationResult(reportError(VK_ERROR_FEATURE_NOT_PRESENT, "vkCreateQueryPool: VK_QUERY_TYPE_PIPELINE_STATISTICS is not supported."));
+	_queryElementCount = std::max(1, __builtin_popcount(pCreateInfo->pipelineStatistics));
+	_zeros.resize(size_t(pCreateInfo->queryCount) * _queryElementCount, 0);
+	static bool wasLogged = false;
+	if ( !wasLogged ) {
+		wasLogged = true;
+		MVKLogInfo("VK_QUERY_TYPE_PIPELINE_STATISTICS is not supported by Metal. Pipeline statistics queries will report zero.");
 	}
+}
+
+void MVKPipelineStatisticsQueryPool::endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) {
+	cmdEncoder->markEmulatedQuery(this, query);
+	MVKQueryPool::endQuery(query, cmdEncoder);
+}
+
+NSData* MVKPipelineStatisticsQueryPool::getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) {
+	return [NSData dataWithBytesNoCopy: (void*)&_zeros[size_t(firstQuery) * _queryElementCount]
+								length: size_t(queryCount) * _queryElementCount * sizeof(uint64_t)
+						  freeWhenDone: false];
+}
+
+id<MTLBuffer> MVKPipelineStatisticsQueryPool::getResultBuffer(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, NSUInteger& offset) {
+	size_t size = size_t(queryCount) * _queryElementCount * sizeof(uint64_t);
+	const MVKMTLBufferAllocation* tempBuff = cmdEncoder->getTempMTLBuffer(size);
+	memset(tempBuff->getContents(), 0, size);
+	offset = tempBuff->_offset;
+	return tempBuff->_mtlBuffer;
+}
+
+id<MTLComputeCommandEncoder> MVKPipelineStatisticsQueryPool::encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, uint32_t index) {
+	id<MTLComputeCommandEncoder> mtlCmdEnc = cmdEncoder->getMTLComputeEncoder(kMVKCommandUseCopyQueryPoolResults);
+	cmdEncoder->setComputeBytes(mtlCmdEnc, &_zeros[size_t(firstQuery) * _queryElementCount], size_t(queryCount) * _queryElementCount * sizeof(uint64_t), index);
+	return mtlCmdEnc;
 }
 
 

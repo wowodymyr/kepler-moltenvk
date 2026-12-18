@@ -17,6 +17,8 @@
  */
 
 #include "MVKMTLBufferAllocation.h"
+#include <atomic>
+std::atomic<int64_t> g_mvkMemPool[40], g_mvkMemPoolCnt[40], g_mvkInFlight, g_mvkPools; // TEMP memstats
 
 
 #pragma mark -
@@ -46,12 +48,14 @@ MVKMTLBufferAllocation* MVKMTLBufferAllocationPool::newObject() {
 void MVKMTLBufferAllocationPool::addMTLBuffer() {
     MTLResourceOptions mbOpts = (_mtlStorageMode << MTLResourceStorageModeShift) | MTLResourceCPUCacheModeDefaultCache;
     _mtlBuffers.push_back({ [getMTLDevice() newBufferWithLength: _mtlBufferLength options: mbOpts], 0 });
+	{ extern std::atomic<int64_t> g_mvkMemPool[40], g_mvkMemPoolCnt[40]; uint32_t e = mvkPowerOfTwoExponent(_allocationLength); if (e < 40) { g_mvkMemPool[e] += _mtlBufferLength; g_mvkMemPoolCnt[e]++; } }
 	getDevice()->makeResident(_mtlBuffers.back().mtlBuffer);
     _nextOffset = 0;
 }
 
 MVKMTLBufferAllocation* MVKMTLBufferAllocationPool::acquireAllocationUnlocked() {
     MVKMTLBufferAllocation* ba = acquireObject();
+	g_mvkInFlight += (int64_t)_allocationLength;
     if (!_mtlBuffers[ba->_poolIndex].allocationCount++) {
         [ba->_mtlBuffer setPurgeableState: MTLPurgeableStateNonVolatile];
     }
@@ -68,6 +72,7 @@ MVKMTLBufferAllocation* MVKMTLBufferAllocationPool::acquireAllocation() {
 }
 
 void MVKMTLBufferAllocationPool::returnAllocationUnlocked(MVKMTLBufferAllocation* ba) {
+	g_mvkInFlight -= (int64_t)_allocationLength;
     if (!--_mtlBuffers[ba->_poolIndex].allocationCount) {
         [ba->_mtlBuffer setPurgeableState: MTLPurgeableStateVolatile];
     }
@@ -93,6 +98,7 @@ MVKMTLBufferAllocationPool::MVKMTLBufferAllocationPool(MVKDevice* device, NSUInt
     _mtlBufferLength = _allocationLength * (isDedicated ? 1 : calcMTLBufferAllocationCount());
     _mtlStorageMode = mtlStorageMode;
     _nextOffset = _mtlBufferLength;     // Force a MTLBuffer to be added on first access
+	g_mvkPools++;
 }
 
 // Returns the number of regions to allocate per MTLBuffer, as determined from the allocation size.
@@ -106,6 +112,8 @@ uint32_t MVKMTLBufferAllocationPool::calcMTLBufferAllocationCount() {
 }
 
 MVKMTLBufferAllocationPool::~MVKMTLBufferAllocationPool() {
+	g_mvkPools--;
+	{ for (auto& b : _mtlBuffers) { uint32_t e = mvkPowerOfTwoExponent(_allocationLength); if (e < 40) { g_mvkMemPool[e] -= _mtlBufferLength; g_mvkMemPoolCnt[e]--; } } }
     for (uint32_t bufferIndex = 0; bufferIndex < _mtlBuffers.size(); ++bufferIndex) {
 		getDevice()->removeResidency(_mtlBuffers[bufferIndex].mtlBuffer);
         [_mtlBuffers[bufferIndex].mtlBuffer release];

@@ -233,13 +233,25 @@ protected:
 #pragma mark MVKPipelineStatisticsQueryPool
 
 /** A Vulkan query pool for a query pool type that tracks pipeline statistics. */
+/**
+ * Metal has no pipeline statistics counters. Instead of failing pool creation (which crashes
+ * translation layers such as DXVK that create these pools unconditionally), queries complete
+ * normally and report zero for every requested statistic.
+ */
 class MVKPipelineStatisticsQueryPool : public MVKGPUCounterQueryPool {
 
 public:
+	void endQuery(uint32_t query, MVKCommandEncoder* cmdEncoder) override;
+
     MVKPipelineStatisticsQueryPool(MVKDevice* device, const VkQueryPoolCreateInfo* pCreateInfo);
 
 protected:
 	void propagateDebugName() override {}
+	NSData* getQuerySourceData(uint32_t firstQuery, uint32_t queryCount) override;
+	id<MTLBuffer> getResultBuffer(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, NSUInteger& offset) override;
+	id<MTLComputeCommandEncoder> encodeComputeCopyResults(MVKCommandEncoder* cmdEncoder, uint32_t firstQuery, uint32_t queryCount, uint32_t index) override;
+
+	MVKSmallVector<uint64_t> _zeros;
 };
 
 

@@ -282,6 +282,7 @@ public:
 
 	/** Begins a Metal render pass for the current render subpass. */
 	void beginMetalRenderPass(MVKCommandUse cmdUse);
+	uintptr_t _keplerRestartCaller = 0;
 
 	/** 
 	 * If a Metal render pass has started, and it needs to be restarted,
@@ -475,6 +476,9 @@ public:
 
     /** Marks a timestamp for the specified query. */
     void markTimestamp(MVKTimestampQueryPool* pQueryPool, uint32_t query);
+
+	/** Registers a query whose results are produced on the host when the command buffer completes. */
+	void markEmulatedQuery(MVKQueryPool* pQueryPool, uint32_t query) { addActivatedQueries(pQueryPool, query, 1); }
 
     /** Reset a range of queries. */
     void resetQueries(MVKQueryPool* pQueryPool, uint32_t firstQuery, uint32_t queryCount);

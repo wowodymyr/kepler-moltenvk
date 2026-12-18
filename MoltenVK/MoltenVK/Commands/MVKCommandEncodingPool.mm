@@ -82,10 +82,8 @@ MVKMTLBufferAllocation* MVKCommandEncodingPool::acquireMTLBufferAllocation(NSUIn
     if (isDedicated) {
         return _dedicatedMtlBufferAllocator.acquireMTLBufferRegion(length);
     }
-    if (isPrivate) {
-        return _privateMtlBufferAllocator.acquireMTLBufferRegion(length);
-    }
-    return _mtlBufferAllocator.acquireMTLBufferRegion(length);
+    // Use the device-wide allocators, so that memory is not reserved separately for the peak use of each command pool.
+    return _commandPool->getDevice()->getSharedTempMTLBufferAllocator(isPrivate)->acquireMTLBufferRegion(length);
 }
 
 
