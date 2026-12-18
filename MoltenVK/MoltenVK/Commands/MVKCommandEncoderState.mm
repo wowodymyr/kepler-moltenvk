@@ -58,6 +58,16 @@ static void useResourceCompute(id<MTLCommandEncoder> encoder, id<MTLResource> re
 	[static_cast<id<MTLComputeCommandEncoder>>(encoder) useResource:resource usage:usage];
 }
 
+
+// Kepler debug: legacy NVIDIA GPUs fault (MMU FAULT_PDE at 0x0) when a shader reads a nil buffer or texture.
+static void mvkKeplerReportNil(const char* stage, const char* kind, NSUInteger index) {
+	static const bool enabled = getenv("MVK_KEPLER_NIL_CHECK") != nullptr;
+	static std::atomic<uint32_t> count{0};
+	if (!enabled) { return; }
+	uint32_t n = count.fetch_add(1);
+	if (n < 200 || (n % 10000) == 0) { fprintf(stderr, "[kepler-nil] %s %s bound nil at index %lu (#%u)\n", stage, kind, (unsigned long)index, n); }
+}
+
 struct MVKFragmentBinder {
 	static SEL selSetBytes()   { return @selector(setFragmentBytes:length:atIndex:); }
 	static SEL selSetBuffer()  { return @selector(setFragmentBuffer:offset:atIndex:); }
@@ -66,6 +76,7 @@ struct MVKFragmentBinder {
 	static SEL selSetSampler() { return @selector(setFragmentSamplerState:atIndex:); }
 	static MVKResourceBinder::UseResource useResource() { return useResourceGraphics; }
 	static void setBuffer(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+		if (!buffer) { mvkKeplerReportNil("fragment", "buffer", index); }
 		[encoder setFragmentBuffer:buffer offset:offset atIndex:index];
 	}
 	static void setBufferOffset(id<MTLRenderCommandEncoder> encoder, NSUInteger offset, NSUInteger index) {
@@ -75,9 +86,11 @@ struct MVKFragmentBinder {
 		[encoder setFragmentBytes:bytes length:length atIndex:index];
 	}
 	static void setTexture(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> texture, NSUInteger index) {
+		if (!texture) { mvkKeplerReportNil("fragment", "texture", index); }
 		[encoder setFragmentTexture:texture atIndex:index];
 	}
 	static void setSampler(id<MTLRenderCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index) {
+		if (!sampler) { mvkKeplerReportNil("fragment", "sampler", index); }
 		[encoder setFragmentSamplerState:sampler atIndex:index];
 	}
 };
@@ -92,12 +105,14 @@ struct MVKVertexBinder {
 	static SEL selSetBufferDynamic() { return @selector(setVertexBuffer:offset:attributeStride:atIndex:); }
 	static SEL selSetOffsetDynamic() { return @selector(setVertexBufferOffset:attributeStride:atIndex:); }
 	static void setBuffer(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+		if (!buffer) { mvkKeplerReportNil("vertex", "buffer", index); }
 		[encoder setVertexBuffer:buffer offset:offset atIndex:index];
 	}
 	static void setBufferOffset(id<MTLRenderCommandEncoder> encoder, NSUInteger offset, NSUInteger index) {
 		[encoder setVertexBufferOffset:offset atIndex:index];
 	}
 	static void setBufferDynamic(id<MTLRenderCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger stride, NSUInteger index) {
+		if (!buffer) { mvkKeplerReportNil("vertex", "buffer", index); }
 		[encoder setVertexBuffer:buffer offset:offset attributeStride:stride atIndex:index];
 	}
 	static void setBufferOffsetDynamic(id<MTLRenderCommandEncoder> encoder, NSUInteger offset, NSUInteger stride, NSUInteger index) {
@@ -107,9 +122,11 @@ struct MVKVertexBinder {
 		[encoder setVertexBytes:bytes length:length atIndex:index];
 	}
 	static void setTexture(id<MTLRenderCommandEncoder> encoder, id<MTLTexture> texture, NSUInteger index) {
+		if (!texture) { mvkKeplerReportNil("vertex", "texture", index); }
 		[encoder setVertexTexture:texture atIndex:index];
 	}
 	static void setSampler(id<MTLRenderCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index) {
+		if (!sampler) { mvkKeplerReportNil("vertex", "sampler", index); }
 		[encoder setVertexSamplerState:sampler atIndex:index];
 	}
 };
@@ -124,12 +141,14 @@ struct MVKComputeBinder {
 	static SEL selSetBufferDynamic() { return @selector(setBuffer:offset:attributeStride:atIndex:); }
 	static SEL selSetOffsetDynamic() { return @selector(setBufferOffset:attributeStride:atIndex:); }
 	static void setBuffer(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger index) {
+		if (!buffer) { mvkKeplerReportNil("compute", "buffer", index); }
 		[encoder setBuffer:buffer offset:offset atIndex:index];
 	}
 	static void setBufferOffset(id<MTLComputeCommandEncoder> encoder, NSUInteger offset, NSUInteger index) {
 		[encoder setBufferOffset:offset atIndex:index];
 	}
 	static void setBufferDynamic(id<MTLComputeCommandEncoder> encoder, id<MTLBuffer> buffer, NSUInteger offset, NSUInteger stride, NSUInteger index) {
+		if (!buffer) { mvkKeplerReportNil("compute", "buffer", index); }
 		[encoder setBuffer:buffer offset:offset attributeStride:stride atIndex:index];
 	}
 	static void setBufferOffsetDynamic(id<MTLComputeCommandEncoder> encoder, NSUInteger offset, NSUInteger stride, NSUInteger index) {
@@ -139,9 +158,11 @@ struct MVKComputeBinder {
 		[encoder setBytes:bytes length:length atIndex:index];
 	}
 	static void setTexture(id<MTLComputeCommandEncoder> encoder, id<MTLTexture> texture, NSUInteger index) {
+		if (!texture) { mvkKeplerReportNil("compute", "texture", index); }
 		[encoder setTexture:texture atIndex:index];
 	}
 	static void setSampler(id<MTLComputeCommandEncoder> encoder, id<MTLSamplerState> sampler, NSUInteger index) {
+		if (!sampler) { mvkKeplerReportNil("compute", "sampler", index); }
 		[encoder setSamplerState:sampler atIndex:index];
 	}
 };
