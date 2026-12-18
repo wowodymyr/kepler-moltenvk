@@ -1736,8 +1736,15 @@ bool MVKGraphicsPipeline::addFragmentShaderToPipeline(MTLRenderPipelineDescripto
 #if MVK_USE_METAL_PRIVATE_API
 			if (!getMVKConfig().useMetalPrivateAPI) {
 #endif
-				if (pCreateInfo->pMultisampleState->pSampleMask && pCreateInfo->pMultisampleState->pSampleMask[0] != 0xffffffff) {
-					shaderConfig.options.mslOptions.additional_fixed_sample_mask = pCreateInfo->pMultisampleState->pSampleMask[0];
+				// Only the bits of samples that exist matter. D3D translation layers commonly pass masks such as 0xFFFF;
+				// emitting a sample mask output for those needlessly disables early fragment tests on some GPUs.
+				if (pCreateInfo->pMultisampleState->pSampleMask) {
+					uint32_t sampleCount = mvkSampleCountFromVkSampleCountFlagBits(pCreateInfo->pMultisampleState->rasterizationSamples);
+					uint32_t allSamples = (sampleCount >= 32) ? 0xffffffff : ((1u << sampleCount) - 1);
+					uint32_t mask = pCreateInfo->pMultisampleState->pSampleMask[0] & allSamples;
+					if (mask != allSamples) {
+						shaderConfig.options.mslOptions.additional_fixed_sample_mask = mask;
+					}
 				}
 #if MVK_USE_METAL_PRIVATE_API
 			}
