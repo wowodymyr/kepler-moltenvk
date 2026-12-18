@@ -28,6 +28,7 @@ void mvkKeplerStatsRestart(MTLRenderPassDescriptor* rpd, uintptr_t caller);
 #include "MVKCmdDraw.h"
 #include "MVKCmdRendering.h"
 #include <sys/mman.h>
+#include <mutex>
 
 using namespace std;
 
@@ -714,6 +715,40 @@ void MVKCommandEncoder::encodeSecondary(MVKCommandBuffer* secondaryCmdBuffer) {
 	}
 }
 
+#include <map>
+#include <tuple>
+
+/** Attaches a private R8Unorm texture when a render pass has no attachments at all. */
+static void mvkKeplerAddDummyAttachment(MTLRenderPassDescriptor* desc, id<MTLDevice> mtlDev) {
+	for (uint32_t i = 0; i < 8; i++) { if (desc.colorAttachments[i].texture) { return; } }
+	if (desc.depthAttachment.texture || desc.stencilAttachment.texture) { return; }
+	if (desc.renderTargetArrayLength > 1) { return; }
+
+	NSUInteger w = std::max<NSUInteger>(desc.renderTargetWidth, 1), h = std::max<NSUInteger>(desc.renderTargetHeight, 1);
+	NSUInteger samples = std::max<NSUInteger>(desc.defaultRasterSampleCount, 1);
+	static std::mutex lock;
+	static std::map<std::tuple<void*, NSUInteger, NSUInteger, NSUInteger>, id<MTLTexture>> cache;
+	id<MTLTexture> tex = nil;
+	{
+		std::lock_guard<std::mutex> guard(lock);
+		auto key = std::make_tuple((__bridge void*)mtlDev, w, h, samples);
+		auto it = cache.find(key);
+		if (it != cache.end()) {
+			tex = it->second;
+		} else {
+			MTLTextureDescriptor* td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat: MTLPixelFormatR8Unorm width: w height: h mipmapped: NO];
+			if (samples > 1) { td.textureType = MTLTextureType2DMultisample; td.sampleCount = samples; }
+			td.storageMode = MTLStorageModePrivate;
+			td.usage = MTLTextureUsageRenderTarget;
+			tex = [mtlDev newTextureWithDescriptor: td];	// retained by the cache
+			cache[key] = tex;
+		}
+	}
+	desc.colorAttachments[0].texture = tex;
+	desc.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+	desc.colorAttachments[0].storeAction = MTLStoreActionDontCare;
+}
+
 void MVKCommandEncoder::beginRendering(MVKCommand* rendCmd, const VkRenderingInfo* pRenderingInfo) {
 
 	VkSubpassContents contents = (mvkIsAnyFlagEnabled(pRenderingInfo->flags, VK_RENDERING_CONTENTS_SECONDARY_COMMAND_BUFFERS_BIT)
@@ -1073,6 +1108,10 @@ void MVKCommandEncoder::beginMetalRenderPass(MVKCommandUse cmdUse) {
 		auto sampPosns = _state.updateSamplePositions();
 		[mtlRPDesc setSamplePositions: sampPosns.data() count: sampPosns.size()];
 	}
+
+	// Kepler/legacy Mac GPUs cannot render without any attachment (pipelines without pixel
+	// formats fail validation). Give attachment-less passes a matching dummy R8 target.
+	mvkKeplerAddDummyAttachment(mtlRPDesc, getMTLDevice());
 
     mvkKeplerStatsRenderPass(mtlRPDesc, false);
     if (cmdUse == kMVKCommandUseRestartSubpass) { mvkKeplerStatsRestart(mtlRPDesc, _keplerRestartCaller); }

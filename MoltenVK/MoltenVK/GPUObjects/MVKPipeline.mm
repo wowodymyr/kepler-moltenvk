@@ -2135,6 +2135,18 @@ void MVKGraphicsPipeline::addFragmentOutputToPipeline(MTLRenderPipelineDescripto
 		plDesc.stencilAttachmentPixelFormat = mtlDepthPixFmt;
 	}
 
+	// Kepler/legacy Mac GPUs: a rasterizing pipeline needs at least one pixel format.
+	// Match the dummy R8 target that the encoder attaches to attachment-less passes.
+	if (_isRasterizing && plDesc.depthAttachmentPixelFormat == MTLPixelFormatInvalid &&
+		plDesc.stencilAttachmentPixelFormat == MTLPixelFormatInvalid) {
+		bool anyColor = false;
+		for (uint32_t i = 0; i < 8; i++) { anyColor |= plDesc.colorAttachments[i].pixelFormat != MTLPixelFormatInvalid; }
+		if ( !anyColor ) {
+			plDesc.colorAttachments[0].pixelFormat = MTLPixelFormatR8Unorm;
+			plDesc.colorAttachments[0].writeMask = MTLColorWriteMaskNone;
+		}
+	}
+
     // Multisampling - must ignore allowed bad pMultisampleState pointer if rasterization disabled
     if (_isRasterizing && pCreateInfo->pMultisampleState) {
         plDesc.rasterSampleCount = mvkSampleCountFromVkSampleCountFlagBits(pCreateInfo->pMultisampleState->rasterizationSamples);
