@@ -215,6 +215,12 @@ public:
 	 */
 	bool shouldIgnoreNoContraction() const;
 
+	/**
+	 * Returns whether shader conversion should avoid Metal interpolant<T, ...> pull-model inputs.
+	 * On NVIDIA Kepler (Mac1-only) GPUs, GeForceAIRPlugin crashes with SIGSEGV on any interpolant<>.
+	 */
+	bool shouldDisableInterpolants() const;
+
 	/** Returns whether shaders should use fast:: rather than precise:: transcendental functions (NVIDIA Kepler). */
 	bool shouldUseFastTranscendentals() const;
 

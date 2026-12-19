@@ -5738,6 +5738,12 @@ bool MVKPhysicalDevice::shouldIgnoreNoContraction() const {
 	return isNVIDIAGPU() && isMacGPUFamily1() && !supportsMTLGPUFamily(Mac2);
 }
 
+bool MVKPhysicalDevice::shouldDisableInterpolants() const {
+	static const char* keep = getenv("MVK_KEPLER_KEEP_INTERPOLANTS");
+	if (keep) { return false; }
+	return isNVIDIAGPU() && isMacGPUFamily1() && !supportsMTLGPUFamily(Mac2);
+}
+
 MVKMTLBufferAllocator* MVKDevice::getSharedTempMTLBufferAllocator(bool isPrivate) {
 	std::lock_guard<std::mutex> lock(_sharedTempMTLBufferAllocatorLock);
 	auto& alloc = _sharedTempMTLBufferAllocators[isPrivate ? 1 : 0];

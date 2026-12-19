@@ -2188,6 +2188,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
 	auto& mvkCfg = getMVKConfig();
     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
     shaderConfig.options.mslOptions.ignore_nocontraction = getPhysicalDevice()->shouldIgnoreNoContraction();
+    shaderConfig.options.mslOptions.disable_interpolants = getPhysicalDevice()->shouldDisableInterpolants();
     shaderConfig.options.mslOptions.fast_transcendentals = getPhysicalDevice()->shouldUseFastTranscendentals();
     // Keep the position invariant if the vertex stage asks for any invariant output, so that multi-pass
     // rendering with an EQUAL depth test sees the same depth in every pass.
@@ -2652,6 +2653,7 @@ MVKMTLFunction MVKComputePipeline::getMTLFunction(const VkComputePipelineCreateI
 	shaderConfig.options.entryPointStage = spv::ExecutionModelGLCompute;
     shaderConfig.options.mslOptions.msl_version = mtlFeats.mslVersion;
     shaderConfig.options.mslOptions.ignore_nocontraction = getPhysicalDevice()->shouldIgnoreNoContraction();
+    shaderConfig.options.mslOptions.disable_interpolants = getPhysicalDevice()->shouldDisableInterpolants();
     shaderConfig.options.mslOptions.fast_transcendentals = getPhysicalDevice()->shouldUseFastTranscendentals();
     shaderConfig.options.mslOptions.texel_buffer_texture_width = mtlFeats.maxTextureDimension;
     shaderConfig.options.mslOptions.r32ui_linear_texture_alignment = (uint32_t)_device->getVkFormatTexelBufferAlignment(VK_FORMAT_R32_UINT, this);
@@ -3046,6 +3048,7 @@ namespace SPIRV_CROSS_NAMESPACE {
 				opt.enable_decoration_binding,
 				opt.texture_buffer_native,
 				opt.emulate_image_atomics,
+				opt.disable_interpolants,
 				opt.ignore_nocontraction,
 				opt.fast_transcendentals,
 				opt.force_position_invariant,
