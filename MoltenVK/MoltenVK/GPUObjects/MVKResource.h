@@ -65,6 +65,9 @@ public:
 									MVKCommandEncoder* cmdEncoder,
 									MVKCommandUse cmdUse) = 0;
 
+	bool isTrackedForHostReadSync() const { return _inHostReadSyncList.load(std::memory_order_acquire); }
+	void setTrackedForHostReadSync(bool tracked) { _inHostReadSyncList.store(tracked, std::memory_order_release); }
+
 	
 #pragma mark Construction
 
@@ -77,4 +80,5 @@ protected:
     VkDeviceSize _byteAlignment = 0;
 	VkExternalMemoryHandleTypeFlags _externalMemoryHandleTypes = 0;
 	bool _requiresDedicatedMemoryAllocation = false;
+	std::atomic<bool> _inHostReadSyncList = { false };
 };

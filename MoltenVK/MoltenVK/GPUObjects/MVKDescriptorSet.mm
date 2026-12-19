@@ -1259,8 +1259,10 @@ static void writeDescriptorSetCPUBuffer(
 								desc->a = tex;
 								if (immutableSamplers[i]->isYCBCR())
 									desc->b = img->getMTLTexture(1);
-								else
-									desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+								else {
+									uint32_t imgSize = img->getImage()->getIsLinearOrAtomics() ? static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]) : 0;
+									desc->meta.img = { imgSize, img->getPackedSwizzle() };
+								}
 							} else {
 								*desc = {};
 							}
@@ -1276,7 +1278,8 @@ static void writeDescriptorSetCPUBuffer(
 						if (auto* img = reinterpret_cast<MVKImageView*>(static_cast<const VkDescriptorImageInfo*>(src)->imageView)) {
 							id<MTLTexture> tex = img->getMTLTexture();
 							desc->a = tex;
-							desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+							uint32_t imgSize = img->getImage()->getIsLinearOrAtomics() ? static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]) : 0;
+							desc->meta.img = { imgSize, img->getPackedSwizzle() };
 						} else {
 							*desc = {};
 						}
@@ -1302,7 +1305,8 @@ static void writeDescriptorSetCPUBuffer(
 							desc->c = img->getMTLTexture(2);
 						} else {
 							desc->b = nullptr;
-							desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+							uint32_t imgSize = img->getImage()->getIsLinearOrAtomics() ? static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]) : 0;
+							desc->meta.img = { imgSize, img->getPackedSwizzle() };
 						}
 					} else {
 						*desc = {};
@@ -1313,7 +1317,8 @@ static void writeDescriptorSetCPUBuffer(
 					if (img) {
 						id<MTLTexture> tex = img->getMTLTexture();
 						desc->a = tex;
-						desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+						uint32_t imgSize = img->getImage()->getIsLinearOrAtomics() ? static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]) : 0;
+						desc->meta.img = { imgSize, img->getPackedSwizzle() };
 					} else {
 						desc->a = nil;
 						desc->meta = {};
@@ -1345,9 +1350,15 @@ static void writeDescriptorSetCPUBuffer(
 						if (img) {
 							id<MTLTexture> tex = img->getMTLTexture();
 							desc->a = tex;
-							desc->b = [tex buffer];
-							desc->offset = [tex bufferOffset];
-							desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+							if (img->getImage()->getIsLinearOrAtomics()) {
+								desc->b = [tex buffer];
+								desc->offset = [tex bufferOffset];
+								desc->meta.img = { static_cast<uint32_t>([tex height] * [tex bufferBytesPerRow]), img->getPackedSwizzle() };
+							} else {
+								desc->b = nil;
+								desc->offset = 0;
+								desc->meta.img = { 0, img->getPackedSwizzle() };
+							}
 						} else {
 							*desc = {};
 						}

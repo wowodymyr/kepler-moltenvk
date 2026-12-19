@@ -26,10 +26,12 @@ VkResult MVKResource::bindDeviceMemory(MVKDeviceMemory* mvkMem, VkDeviceSize mem
 	// Don't do anything with a non-zero offset into a dedicated allocation.
 	if (mvkMem && mvkMem->isDedicatedAllocation() && memOffset) {
 		_deviceMemory = nullptr;
+		_device->updateHostReadSyncTracking(this);
 		return VK_SUCCESS;
 	}
 	_deviceMemory = mvkMem;
 	_deviceMemoryOffset = memOffset;
+	_device->updateHostReadSyncTracking(this);
 	return VK_SUCCESS;
 }
 

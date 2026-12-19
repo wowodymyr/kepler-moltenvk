@@ -1045,8 +1045,12 @@ void MVKVulkanGraphicsCommandEncoderState::bindDescriptorSets(
 	uint32_t dynamicOffsetCount,
 	const uint32_t* dynamicOffsets)
 {
+	const auto& counts = layout->getResourceCounts();
 	for (uint32_t i = 0; i <= kMVKShaderStageFragment; i++) {
 		MVKShaderStage stage = static_cast<MVKShaderStage>(i);
+		const auto& sc = counts.stages[stage];
+		if (!sc.dynamicOffsetBufferIndex && !sc.textureIndex && !sc.bufferIndex)
+			continue;
 		::bindDescriptorSets(_implicitBufferData[stage], stage, layout, firstSet, setCount, sets, dynamicOffsetCount, dynamicOffsets);
 	}
 	for (uint32_t i = 0; i < setCount; i++) {

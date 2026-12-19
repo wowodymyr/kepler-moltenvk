@@ -183,6 +183,7 @@ public:
 
 	/** Returns whether this image has a linear memory layout. */
 	bool getIsLinear() { return _isLinear; }
+	bool getIsLinearOrAtomics() const { return _isLinear || _isLinearForAtomics; }
 
 	/** Returns whether this image is allowed to alias another image. */
 	bool getIsAliasable() { return _isAliasable; }

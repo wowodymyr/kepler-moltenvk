@@ -1118,6 +1118,9 @@ public:
 	id<MTLTexture> newZeroMTLTexture(MTLTextureType texType, MVKFormatType fmtType);
 	std::atomic<uint32_t> _shaderSwizzleViewCount{0};
 	std::atomic<bool> _hasPipelinesWithoutShaderSwizzle{false};
+	/** Adds a resource tracking entry only if host-accessible non-coherent on discrete GPU. */
+	void updateHostReadSyncTracking(MVKResource* rez);
+
 protected:
 	MVKExtensionList _enabledExtensions;
 	VkPhysicalDeviceFeatures _enabledFeatures;

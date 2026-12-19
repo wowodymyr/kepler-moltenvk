@@ -4773,12 +4773,29 @@ void MVKDevice::destroyPrivateDataSlot(VkPrivateDataSlot privateDataSlot,
 // the GPU might not be aware that the MTLBuffer needs to be made resident.
 // Track the buffer as needing to be made resident if a shader is bound that uses
 // PhysicalStorageBufferAddresses to access the contents of the underlying MTLBuffer.
+void MVKDevice::updateHostReadSyncTracking(MVKResource* rez) {
+	if ( !rez ) { return; }
+	bool needsTrack = (!_physicalDevice->_hasUnifiedMemory && rez->isMemoryHostAccessible() && !rez->isMemoryHostCoherent());
+	if (needsTrack == rez->isTrackedForHostReadSync()) { return; }
+	lock_guard<mutex> lock(_rezLock);
+	if (needsTrack) {
+		if (!rez->isTrackedForHostReadSync()) {
+			_resources.push_back(rez);
+			rez->setTrackedForHostReadSync(true);
+		}
+	} else {
+		if (rez->isTrackedForHostReadSync()) {
+			mvkRemoveFirstOccurance(_resources, rez);
+			rez->setTrackedForHostReadSync(false);
+		}
+	}
+}
+
 MVKBuffer* MVKDevice::addBuffer(MVKBuffer* mvkBuff) {
 	if ( !mvkBuff ) { return mvkBuff; }
 
-	lock_guard<mutex> lock(_rezLock);
-	_resources.push_back(mvkBuff);
 	if (mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
+		lock_guard<mutex> lock(_rezLock);
 		_gpuAddressableBuffers.push_back(mvkBuff);
 	}
 	return mvkBuff;
@@ -4787,10 +4804,17 @@ MVKBuffer* MVKDevice::addBuffer(MVKBuffer* mvkBuff) {
 MVKBuffer* MVKDevice::removeBuffer(MVKBuffer* mvkBuff) {
 	if ( !mvkBuff ) { return mvkBuff; }
 
-	lock_guard<mutex> lock(_rezLock);
-	mvkRemoveFirstOccurance(_resources, mvkBuff);
-	if (mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT)) {
-		mvkRemoveFirstOccurance(_gpuAddressableBuffers, mvkBuff);
+	bool track = mvkBuff->isTrackedForHostReadSync();
+	bool gpa = mvkIsAnyFlagEnabled(mvkBuff->getUsage(), VK_BUFFER_USAGE_2_SHADER_DEVICE_ADDRESS_BIT);
+	if (track || gpa) {
+		lock_guard<mutex> lock(_rezLock);
+		if (track) {
+			mvkRemoveFirstOccurance(_resources, static_cast<MVKResource*>(mvkBuff));
+			mvkBuff->setTrackedForHostReadSync(false);
+		}
+		if (gpa) {
+			mvkRemoveFirstOccurance(_gpuAddressableBuffers, mvkBuff);
+		}
 	}
 	return mvkBuff;
 }
@@ -4803,21 +4827,24 @@ void MVKDevice::encodeGPUAddressableBuffers(MVKUseResourceHelper& resources, MVK
 }
 
 MVKImage* MVKDevice::addImage(MVKImage* mvkImg) {
-	if ( !mvkImg ) { return mvkImg; }
-
-	lock_guard<mutex> lock(_rezLock);
-	for (auto& mb : mvkImg->_memoryBindings) {
-		_resources.push_back(mb);
-	}
 	return mvkImg;
 }
 
 MVKImage* MVKDevice::removeImage(MVKImage* mvkImg) {
 	if ( !mvkImg ) { return mvkImg; }
 
-	lock_guard<mutex> lock(_rezLock);
+	bool anyTracked = false;
 	for (auto& mb : mvkImg->_memoryBindings) {
-		mvkRemoveFirstOccurance(_resources, mb);
+		if (mb->isTrackedForHostReadSync()) { anyTracked = true; break; }
+	}
+	if (anyTracked) {
+		lock_guard<mutex> lock(_rezLock);
+		for (auto& mb : mvkImg->_memoryBindings) {
+			if (mb->isTrackedForHostReadSync()) {
+				mvkRemoveFirstOccurance(_resources, static_cast<MVKResource*>(mb));
+				mb->setTrackedForHostReadSync(false);
+			}
+		}
 	}
 	return mvkImg;
 }
